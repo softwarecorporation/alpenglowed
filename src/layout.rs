@@ -150,6 +150,7 @@ impl LayoutAction {
         }
     }
 
+    #[cfg(test)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::SplitRow => "split_row",
@@ -214,6 +215,7 @@ impl LayoutAction {
         }
     }
 
+    #[cfg(test)]
     pub fn from_label(label: &str) -> Option<Self> {
         match label
             .trim()
@@ -439,6 +441,7 @@ pub struct NiriColumn {
     pub window_ids: Vec<usize>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowGeometry {
     pub id: usize,
@@ -673,55 +676,41 @@ impl LayoutState {
         }
     }
 
+    #[cfg(test)]
     pub fn set_workarea(&mut self, width: f32, height: f32) {
         self.workarea_width = width.max(320.0);
         self.workarea_height = height.max(240.0);
         self.ensure_focused_column_visible(self.gap);
     }
 
+    #[cfg(test)]
     pub fn set_gap(&mut self, gap: f32) {
         self.gap = gap.max(0.0);
         self.ensure_focused_column_visible(self.gap);
     }
 
-    pub fn workarea(&self) -> (f32, f32) {
-        (self.workarea_width, self.workarea_height)
-    }
-
+    #[cfg(test)]
     pub fn niri_columns(&self) -> &[NiriColumn] {
         &self.columns
     }
 
+    #[cfg(test)]
     pub fn viewport_x(&self) -> f32 {
         self.viewport_x
     }
 
+    #[cfg(test)]
     pub fn room_layout(&self) -> RoomLayoutKind {
         self.room_layout
     }
 
+    #[cfg(test)]
     pub fn focused_column_width(&self) -> ColumnWidth {
         self.columns
             .iter()
             .find(|col| col.window_ids.contains(&self.focused))
             .map(|col| col.width)
             .unwrap_or(ColumnWidth::OneHalf)
-    }
-
-    pub fn niri_summary(&self) -> String {
-        let col_count = self.columns.len();
-        let active_col = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let width_label = self.focused_column_width().label();
-        let room_label = self.room_layout().label();
-        format!(
-            "{col_count} cols • col {active_col}/{col_count} ({width_label}) • room {room_label} • pan {:.0}px",
-            self.viewport_x()
-        )
     }
 
     pub fn apply(&mut self, action: &LayoutAction) {
@@ -816,6 +805,7 @@ impl LayoutState {
         }
     }
 
+    #[cfg(test)]
     pub fn focused_id(&self) -> usize {
         self.focused
     }
@@ -900,6 +890,7 @@ impl LayoutState {
         true
     }
 
+    #[cfg(test)]
     pub fn compute_geometries(&self, mode: &WindowMode) -> Vec<WindowGeometry> {
         let w = self.workarea_width.max(320.0);
         let h = self.workarea_height.max(240.0);
@@ -1720,6 +1711,7 @@ impl LayoutView {
     }
 }
 
+#[cfg(test)]
 fn compute_tiled_geometries(
     view: &LayoutView,
     x: f32,
