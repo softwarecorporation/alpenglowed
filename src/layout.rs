@@ -458,6 +458,7 @@ pub struct LayoutState {
     next_id: usize,
     workarea_width: f32,
     workarea_height: f32,
+    gap: f32,
     columns: Vec<NiriColumn>,
     viewport_x: f32,
     room_layout: RoomLayoutKind,
@@ -601,6 +602,7 @@ impl LayoutState {
             next_id: 5,
             workarea_width: 1440.0,
             workarea_height: 900.0,
+            gap: 8.0,
             columns: vec![
                 NiriColumn {
                     width: ColumnWidth::OneHalf,
@@ -654,6 +656,7 @@ impl LayoutState {
             next_id: 3,
             workarea_width: 1440.0,
             workarea_height: 900.0,
+            gap: 8.0,
             columns: vec![
                 NiriColumn {
                     width: ColumnWidth::OneHalf,
@@ -673,7 +676,12 @@ impl LayoutState {
     pub fn set_workarea(&mut self, width: f32, height: f32) {
         self.workarea_width = width.max(320.0);
         self.workarea_height = height.max(240.0);
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
+    }
+
+    pub fn set_gap(&mut self, gap: f32) {
+        self.gap = gap.max(0.0);
+        self.ensure_focused_column_visible(self.gap);
     }
 
     pub fn workarea(&self) -> (f32, f32) {
@@ -800,7 +808,12 @@ impl LayoutState {
             LayoutAction::EnterRoomGrid => self.apply_room_layout(RoomLayoutKind::Grid),
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        if !matches!(
+            action,
+            LayoutAction::ScrollViewportLeft | LayoutAction::ScrollViewportRight
+        ) {
+            self.ensure_focused_column_visible(self.gap);
+        }
     }
 
     pub fn focused_id(&self) -> usize {
@@ -848,7 +861,7 @@ impl LayoutState {
             balance_panes(&mut self.root);
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
     }
 
     pub fn split_next(&mut self, title: String) -> usize {
@@ -861,7 +874,7 @@ impl LayoutState {
             self.next_id += 1;
             self.focused = new_id;
             self.sync_niri_columns();
-            self.ensure_focused_column_visible(8.0);
+            self.ensure_focused_column_visible(self.gap);
         }
         self.focused
     }
@@ -883,14 +896,14 @@ impl LayoutState {
             self.focused = fallback;
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
         true
     }
 
-    pub fn compute_geometries(&self, mode: &WindowMode, gap: f32) -> Vec<WindowGeometry> {
+    pub fn compute_geometries(&self, mode: &WindowMode) -> Vec<WindowGeometry> {
         let w = self.workarea_width.max(320.0);
         let h = self.workarea_height.max(240.0);
-        let pad = gap.max(0.0);
+        let pad = self.gap;
         let inner_x = pad;
         let inner_y = pad;
         let inner_w = (w - pad * 2.0).max(100.0);
@@ -1005,7 +1018,7 @@ impl LayoutState {
             window.floating = floating;
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
     }
 
     pub fn set_focused_window_content(
@@ -1022,7 +1035,7 @@ impl LayoutState {
     pub fn focus_window(&mut self, id: usize) {
         if self.find(id).is_some() {
             self.focused = id;
-            self.ensure_focused_column_visible(8.0);
+            self.ensure_focused_column_visible(self.gap);
         }
     }
 
@@ -1234,7 +1247,7 @@ impl LayoutState {
     fn scroll_viewport(&mut self, dir: f32) {
         let step = (self.workarea_width.max(320.0) * 0.35).round();
         let w = self.workarea_width.max(320.0);
-        let pad = 8.0f32;
+        let pad = self.gap;
         let inner_w = (w - pad * 2.0).max(100.0);
         let mut strip_w = 0.0f32;
         for (idx, col) in self.columns.iter().enumerate() {
@@ -2382,6 +2395,23 @@ mod tests {
     }
 
     #[test]
+    fn niri_window_mode_is_available_to_layout_and_serializes_for_ipc() {
+        assert!(WindowMode::all().contains(&WindowMode::NiriStrip));
+        assert_eq!(WindowMode::from_label("niri"), Some(WindowMode::NiriStrip));
+        assert_eq!(
+            WindowMode::from_label("niri_strip"),
+            Some(WindowMode::NiriStrip)
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowMode::NiriStrip).unwrap(),
+            "\"niri_strip\""
+        );
+        let mut layout = LayoutState::new();
+        layout.set_window_mode(&WindowMode::NiriStrip);
+        assert_eq!(layout.compute_geometries(&WindowMode::NiriStrip).len(), 2);
+    }
+
+    #[test]
     fn layout_action_from_label_should_roundtrip() {
         for action in LayoutAction::all() {
             assert_eq!(
@@ -2472,14 +2502,16 @@ mod tests {
         layout.set_workarea(1000.0, 600.0);
         layout.apply(&LayoutAction::BalancePanes);
 
-        let tiled = layout.compute_geometries(&WindowMode::Tiling, 0.0);
+        layout.set_gap(0.0);
+        let tiled = layout.compute_geometries(&WindowMode::Tiling);
         assert_eq!(tiled.len(), 2);
         assert_eq!(tiled[0].x, 0.0);
         assert_eq!(tiled[0].width, 500.0);
         assert_eq!(tiled[1].x, 500.0);
         assert_eq!(tiled[1].width, 500.0);
 
-        let monocle = layout.compute_geometries(&WindowMode::Monocle, 10.0);
+        layout.set_gap(10.0);
+        let monocle = layout.compute_geometries(&WindowMode::Monocle);
         assert_eq!(monocle.len(), 2);
         for geo in &monocle {
             assert_eq!(
@@ -2488,7 +2520,8 @@ mod tests {
             );
         }
 
-        let floating = layout.compute_geometries(&WindowMode::Floating, 0.0);
+        layout.set_gap(0.0);
+        let floating = layout.compute_geometries(&WindowMode::Floating);
         assert_eq!(floating.len(), 2);
         assert!(floating.iter().all(|g| g.floating));
     }
@@ -2497,6 +2530,7 @@ mod tests {
     fn niri_strip_should_cycle_column_widths_and_pan_viewport() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
+        layout.set_gap(0.0);
         layout.focus_window(1);
 
         assert_eq!(layout.focused_column_width(), ColumnWidth::OneHalf);
@@ -2510,7 +2544,7 @@ mod tests {
         assert_eq!(layout.niri_columns().len(), 3);
         assert!(layout.viewport_x() > 0.0);
 
-        let geoms = layout.compute_geometries(&WindowMode::NiriStrip, 0.0);
+        let geoms = layout.compute_geometries(&WindowMode::NiriStrip);
         assert_eq!(geoms.len(), 3);
         let focused_geom = geoms.iter().find(|g| g.focused).unwrap();
         assert!(focused_geom.x >= 0.0 && focused_geom.x + focused_geom.width <= 1200.0);
@@ -2526,13 +2560,14 @@ mod tests {
     fn niri_strip_should_consume_and_expel_windows_in_column() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
+        layout.set_gap(0.0);
         assert_eq!(layout.niri_columns().len(), 2);
 
         layout.apply(&LayoutAction::ConsumeWindowIntoColumn);
         assert_eq!(layout.niri_columns().len(), 1);
         assert_eq!(layout.niri_columns()[0].window_ids, vec![1, 2]);
 
-        let geoms = layout.compute_geometries(&WindowMode::NiriStrip, 0.0);
+        let geoms = layout.compute_geometries(&WindowMode::NiriStrip);
         assert_eq!(geoms.len(), 2);
         assert_eq!(geoms[0].x, geoms[1].x);
         assert_eq!(geoms[0].height, 400.0);
@@ -2540,6 +2575,43 @@ mod tests {
 
         layout.apply(&LayoutAction::ExpelWindowFromColumn);
         assert_eq!(layout.niri_columns().len(), 2);
+    }
+
+    #[test]
+    fn manual_scroll_should_not_reveal_focused_column_again() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1200.0, 800.0);
+        layout.apply(&LayoutAction::MaximizeColumn);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+        assert_eq!(layout.viewport_x(), 420.0);
+        assert_eq!(layout.focused_id(), 1);
+        layout.apply(&LayoutAction::ScrollViewportLeft);
+        assert_eq!(layout.viewport_x(), 0.0);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+        layout.apply(&LayoutAction::FocusFirst);
+        assert_eq!(layout.viewport_x(), 0.0);
+    }
+
+    #[test]
+    fn viewport_bounds_and_visibility_should_use_configured_gap() {
+        for gap in [0.0, 8.0, 24.0, 40.0] {
+            let mut layout = LayoutState::new();
+            layout.set_gap(gap);
+            layout.set_workarea(1200.0, 800.0);
+            layout.apply(&LayoutAction::MaximizeColumn);
+            layout.apply(&LayoutAction::ScrollViewportRight);
+            layout.apply(&LayoutAction::ScrollViewportRight);
+            let geoms = layout.compute_geometries(&WindowMode::NiriStrip);
+            let right_edge = geoms.iter().map(|g| g.x + g.width).fold(0.0f32, f32::max);
+            assert_eq!(right_edge, 1200.0 - gap);
+            layout.apply(&LayoutAction::FocusLast);
+            let focused = layout
+                .compute_geometries(&WindowMode::NiriStrip)
+                .into_iter()
+                .find(|g| g.focused)
+                .unwrap();
+            assert!(focused.x >= gap && focused.x + focused.width <= 1200.0 - gap);
+        }
     }
 
     #[test]

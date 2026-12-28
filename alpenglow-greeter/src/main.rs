@@ -278,6 +278,7 @@ fn open_greeter_window(model: Entity<GreeterModel>, cx: &mut App) {
     .unwrap();
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn session_command_from(raw: Option<&str>) -> Vec<String> {
     let parsed: Vec<String> = raw
         .unwrap_or("")
@@ -298,8 +299,6 @@ fn main() {
         eprintln!("Autologin: use greetd initial_session (see /etc/alpenglow/autologin)");
         return;
     }
-
-    let _ = session_command_from(std::env::var("ALPENGLOW_SESSION_CMD").ok().as_deref());
 
     Application::new().run(|cx: &mut App| {
         let _ = cx

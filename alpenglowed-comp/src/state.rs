@@ -6,13 +6,17 @@
 //! infecting every `impl` with anvil's `<BackendData: Backend>`.
 
 use std::{
-    io::Read, os::unix::net::UnixListener, path::PathBuf, process::Command, sync::Arc,
+    os::unix::net::UnixListener,
+    path::PathBuf,
+    process::{Child, Command},
+    sync::Arc,
     time::Instant,
 };
 
 use smithay::{
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState},
+    output::Output,
     reexports::{
         calloop::{
             generic::Generic, ping::Ping, EventLoop, Interest, LoopSignal, Mode, PostAction,
@@ -21,7 +25,7 @@ use smithay::{
         wayland_server::{
             backend::{ClientData, ClientId, DisconnectReason},
             protocol::wl_surface::WlSurface,
-            Display, DisplayHandle,
+            Display, DisplayHandle, Resource,
         },
     },
     utils::{Logical, Point, SERIAL_COUNTER},
@@ -29,7 +33,10 @@ use smithay::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
-        shell::{wlr_layer::WlrLayerShellState, xdg::XdgShellState},
+        shell::{
+            wlr_layer::WlrLayerShellState,
+            xdg::{ToplevelSurface, XdgShellState},
+        },
         shm::ShmState,
         socket::ListeningSocketSource,
     },
@@ -116,6 +123,7 @@ impl CompColumnWidth {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompNiriColumn {
     pub width: CompColumnWidth,
+    // Stable compositor window IDs, not positions in Space's stacking order.
     pub window_indices: Vec<usize>,
 }
 
@@ -552,9 +560,13 @@ pub struct Alpenglowed {
     pub window_mode: CompWindowMode,
     pub master_axis_row: bool,
     pub master_ratio: f64,
+    pub windows: Vec<(usize, Window)>,
+    pub next_window_id: usize,
+    // Stable window ID; zero means no window is focused.
     pub focused_index: usize,
     pub niri_columns: Vec<CompNiriColumn>,
     pub floating_surfaces: Vec<WlSurface>,
+    pub fullscreen_restore: Vec<(Window, (i32, i32, i32, i32))>,
     pub ipc_socket_path: Option<PathBuf>,
 
     /// Wakes the nested winit window to redraw without busy-spinning.
@@ -605,9 +617,12 @@ impl Alpenglowed {
             window_mode: initial_mode,
             master_axis_row: true,
             master_ratio: 0.5,
+            windows: Vec::new(),
+            next_window_id: 1,
             focused_index: 0,
             niri_columns: Vec::new(),
             floating_surfaces: Vec::new(),
+            fullscreen_restore: Vec::new(),
             ipc_socket_path,
             redraw_ping: None,
         }
@@ -633,15 +648,120 @@ impl Alpenglowed {
         (0, 0, 1440, 900)
     }
 
-    pub fn relayout(&mut self) {
-        let workarea = self.output_workarea();
-        let all_windows: Vec<Window> = self.space.elements().cloned().collect();
-        if all_windows.is_empty() {
-            self.focused_index = 0;
+    pub fn set_fullscreen(
+        &mut self,
+        surface: &ToplevelSurface,
+        fullscreen: bool,
+        output: Option<Output>,
+    ) {
+        let window = self
+            .windows
+            .iter()
+            .find(|(_, win)| win.toplevel() == Some(surface))
+            .map(|(_, win)| win.clone());
+        if !fullscreen {
+            surface.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Fullscreen);
+                state.fullscreen_output = None;
+            });
+            if let Some(pos) = self
+                .fullscreen_restore
+                .iter()
+                .position(|(win, _)| Some(win) == window.as_ref())
+            {
+                let (win, (x, y, w, h)) = self.fullscreen_restore.remove(pos);
+                surface.with_pending_state(|state| state.size = Some((w, h).into()));
+                self.space.map_element(win, (x, y), false);
+            }
+            surface.send_configure();
             return;
         }
-        if self.focused_index >= all_windows.len() {
-            self.focused_index = all_windows.len() - 1;
+        let output = output
+            .or_else(|| {
+                surface.with_pending_state(|state| {
+                    state
+                        .fullscreen_output
+                        .as_ref()
+                        .and_then(Output::from_resource)
+                })
+            })
+            .or_else(|| self.space.outputs().next().cloned());
+        let Some(output) = output else {
+            return;
+        };
+        let Some(geo) = self.space.output_geometry(&output) else {
+            return;
+        };
+        if let Some(win) = &window {
+            if !self
+                .fullscreen_restore
+                .iter()
+                .any(|(saved, _)| saved == win)
+            {
+                if let Some(loc) = self.space.element_location(win) {
+                    let size = surface
+                        .with_pending_state(|state| state.size)
+                        .unwrap_or(win.geometry().size);
+                    self.fullscreen_restore
+                        .push((win.clone(), (loc.x, loc.y, size.w, size.h)));
+                }
+            }
+        }
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Fullscreen);
+            state.states.unset(xdg_toplevel::State::TiledLeft);
+            state.states.unset(xdg_toplevel::State::TiledRight);
+            state.states.unset(xdg_toplevel::State::TiledTop);
+            state.states.unset(xdg_toplevel::State::TiledBottom);
+            state.size = Some(geo.size);
+            state.fullscreen_output = surface
+                .wl_surface()
+                .client()
+                .and_then(|client| output.client_outputs(&client).next());
+        });
+        surface.send_pending_configure();
+        if let Some(win) = window {
+            self.space.map_element(win, geo.loc, false);
+        }
+        self.queue_redraw();
+    }
+
+    fn tiled_window_ids(&self) -> Vec<usize> {
+        self.windows
+            .iter()
+            .filter(|(_, win)| {
+                win.toplevel()
+                    .map(|surface| !self.floating_surfaces.contains(surface.wl_surface()))
+                    .unwrap_or(true)
+            })
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    pub fn relayout(&mut self) {
+        let workarea = self.output_workarea();
+        let all_windows = self.windows.clone();
+        if all_windows.is_empty() {
+            self.focused_index = 0;
+            self.niri_columns.clear();
+            self.queue_redraw();
+            return;
+        }
+        if !all_windows.iter().any(|(id, _)| *id == self.focused_index) {
+            self.focused_index = all_windows[all_windows.len() - 1].0;
+        }
+
+        let mut layout_windows = Vec::new();
+        for (id, win) in &all_windows {
+            if let Some(toplevel) = win.toplevel() {
+                if toplevel
+                    .with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen))
+                {
+                    self.set_fullscreen(toplevel, true, None);
+                    continue;
+                }
+            }
+            layout_windows.push((*id, win.clone()));
         }
 
         if matches!(
@@ -651,12 +771,12 @@ impl Alpenglowed {
             let rects = compute_window_rects(
                 self.window_mode,
                 workarea,
-                all_windows.len(),
+                layout_windows.len(),
                 self.master_axis_row,
                 self.master_ratio,
                 8,
             );
-            for (win, (x, y, w, h)) in all_windows.iter().zip(rects) {
+            for ((_, win), (x, y, w, h)) in layout_windows.iter().zip(rects) {
                 if let Some(toplevel) = win.toplevel() {
                     toplevel.with_pending_state(|state| {
                         state.size = Some((w, h).into());
@@ -670,9 +790,9 @@ impl Alpenglowed {
             return;
         }
 
-        let tiled_windows: Vec<Window> = all_windows
+        let tiled_windows: Vec<(usize, Window)> = layout_windows
             .iter()
-            .filter(|w| {
+            .filter(|(_, w)| {
                 w.toplevel()
                     .map(|t| !self.floating_surfaces.contains(t.wl_surface()))
                     .unwrap_or(true)
@@ -680,13 +800,21 @@ impl Alpenglowed {
             .cloned()
             .collect();
 
-        self.sync_niri_columns(tiled_windows.len());
+        let tiled_ids: Vec<usize> = tiled_windows.iter().map(|(id, _)| *id).collect();
+        self.sync_niri_columns(&self.tiled_window_ids());
 
         if self.window_mode == CompWindowMode::NiriStrip {
+            // Fullscreen keeps its column membership for when it is restored,
+            // but does not consume strip space while covering the output.
+            let mut layout_columns = self.niri_columns.clone();
+            for col in &mut layout_columns {
+                col.window_indices.retain(|id| tiled_ids.contains(id));
+            }
+            layout_columns.retain(|col| !col.window_indices.is_empty());
             let (indexed_rects, _) =
-                compute_niri_strip_rects(workarea, &self.niri_columns, self.focused_index, 8);
+                compute_niri_strip_rects(workarea, &layout_columns, self.focused_index, 8);
             for (win_idx, (x, y, w, h)) in indexed_rects {
-                if let Some(win) = tiled_windows.get(win_idx) {
+                if let Some((_, win)) = tiled_windows.iter().find(|(id, _)| *id == win_idx) {
                     if let Some(toplevel) = win.toplevel() {
                         toplevel.with_pending_state(|state| {
                             state.size = Some((w, h).into());
@@ -714,7 +842,7 @@ impl Alpenglowed {
             8,
         );
 
-        for (win, (x, y, w, h)) in tiled_windows.iter().zip(rects) {
+        for ((_, win), (x, y, w, h)) in tiled_windows.iter().zip(rects) {
             if let Some(toplevel) = win.toplevel() {
                 toplevel.with_pending_state(|state| {
                     state.size = Some((w, h).into());
@@ -732,13 +860,13 @@ impl Alpenglowed {
         self.queue_redraw();
     }
 
-    fn sync_niri_columns(&mut self, tiled_count: usize) {
+    fn sync_niri_columns(&mut self, tiled_ids: &[usize]) {
         for col in &mut self.niri_columns {
-            col.window_indices.retain(|&idx| idx < tiled_count);
+            col.window_indices.retain(|idx| tiled_ids.contains(idx));
         }
         self.niri_columns
             .retain(|col| !col.window_indices.is_empty());
-        for idx in 0..tiled_count {
+        for &idx in tiled_ids {
             if !self
                 .niri_columns
                 .iter()
@@ -752,15 +880,17 @@ impl Alpenglowed {
         }
     }
 
-    pub fn focus_window_at(&mut self, index: usize) {
-        let windows: Vec<Window> = self.space.elements().cloned().collect();
-        if windows.is_empty() {
+    pub fn focus_window_at(&mut self, id: usize) {
+        let Some((_, win)) = self
+            .windows
+            .iter()
+            .find(|(window_id, _)| *window_id == id)
+            .cloned()
+        else {
             return;
-        }
-        let clamped = index.min(windows.len() - 1);
-        self.focused_index = clamped;
-        let win = &windows[clamped];
-        self.space.raise_element(win, true);
+        };
+        self.focused_index = id;
+        self.space.raise_element(&win, true);
         if let Some(toplevel) = win.toplevel() {
             let surface = toplevel.wl_surface().clone();
             let serial = SERIAL_COUNTER.next_serial();
@@ -771,21 +901,50 @@ impl Alpenglowed {
     }
 
     pub fn apply_layout_action(&mut self, action: CompLayoutAction) {
-        let windows: Vec<Window> = self.space.elements().cloned().collect();
+        let windows = self.windows.clone();
         let count = windows.len();
+        let focused_position = windows
+            .iter()
+            .position(|(id, _)| *id == self.focused_index)
+            .unwrap_or(0);
+        let focused = windows
+            .iter()
+            .find(|(id, _)| *id == self.focused_index)
+            .map(|(_, win)| win.clone());
+
+        if matches!(
+            action,
+            CompLayoutAction::Restore | CompLayoutAction::ToggleFullscreen
+        ) {
+            if let Some(win) = &focused {
+                if let Some(toplevel) = win.toplevel() {
+                    if action == CompLayoutAction::Restore {
+                        self.floating_surfaces
+                            .retain(|s| s != toplevel.wl_surface());
+                        self.set_fullscreen(toplevel, false, None);
+                    } else {
+                        let was_fullscreen = toplevel.with_pending_state(|s| {
+                            s.states.contains(xdg_toplevel::State::Fullscreen)
+                        });
+                        self.set_fullscreen(toplevel, !was_fullscreen, None);
+                    }
+                    self.relayout();
+                }
+            }
+            return;
+        }
 
         if let Some((sx, sy, sw, sh)) = snap_rect(action, self.output_workarea()) {
-            if let Some(win) = windows.get(self.focused_index).cloned() {
+            if let Some(win) = focused.clone() {
                 if let Some(toplevel) = win.toplevel() {
+                    self.set_fullscreen(toplevel, false, None);
                     let wl_surf = toplevel.wl_surface().clone();
                     if !self.floating_surfaces.contains(&wl_surf) {
                         self.floating_surfaces.push(wl_surf);
                     }
                     toplevel.with_pending_state(|state| {
                         state.size = Some((sw, sh).into());
-                        if matches!(action, CompLayoutAction::ToggleFullscreen) {
-                            state.states.set(xdg_toplevel::State::Fullscreen);
-                        }
+                        state.states.unset(xdg_toplevel::State::Fullscreen);
                     });
                     toplevel.send_configure();
                 }
@@ -823,19 +982,19 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompLayoutAction::FocusColumnLeft | CompLayoutAction::ScrollViewportLeft => {
-                if self.focused_index > 0 {
-                    self.focus_window_at(self.focused_index - 1);
+                if focused_position > 0 {
+                    self.focus_window_at(windows[focused_position - 1].0);
                     self.relayout();
                 }
             }
             CompLayoutAction::FocusColumnRight | CompLayoutAction::ScrollViewportRight => {
-                if self.focused_index + 1 < count {
-                    self.focus_window_at(self.focused_index + 1);
+                if focused_position + 1 < count {
+                    self.focus_window_at(windows[focused_position + 1].0);
                     self.relayout();
                 }
             }
             CompLayoutAction::MoveColumnLeft => {
-                self.sync_niri_columns(count);
+                self.sync_niri_columns(&self.tiled_window_ids());
                 if let Some(pos) = self
                     .niri_columns
                     .iter()
@@ -848,7 +1007,7 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompLayoutAction::MoveColumnRight => {
-                self.sync_niri_columns(count);
+                self.sync_niri_columns(&self.tiled_window_ids());
                 if let Some(pos) = self
                     .niri_columns
                     .iter()
@@ -861,7 +1020,7 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompLayoutAction::CycleColumnWidth => {
-                self.sync_niri_columns(count);
+                self.sync_niri_columns(&self.tiled_window_ids());
                 if let Some(col) = self
                     .niri_columns
                     .iter_mut()
@@ -872,7 +1031,7 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompLayoutAction::MaximizeColumn => {
-                self.sync_niri_columns(count);
+                self.sync_niri_columns(&self.tiled_window_ids());
                 if let Some(col) = self
                     .niri_columns
                     .iter_mut()
@@ -887,7 +1046,7 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompLayoutAction::ConsumeWindowIntoColumn => {
-                self.sync_niri_columns(count);
+                self.sync_niri_columns(&self.tiled_window_ids());
                 if let Some(pos) = self
                     .niri_columns
                     .iter()
@@ -913,7 +1072,7 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompLayoutAction::ExpelWindowFromColumn => {
-                self.sync_niri_columns(count);
+                self.sync_niri_columns(&self.tiled_window_ids());
                 if let Some(pos) = self
                     .niri_columns
                     .iter()
@@ -941,7 +1100,7 @@ impl Alpenglowed {
             | CompLayoutAction::MoveDown
             | CompLayoutAction::NextDisplay => {
                 if count > 0 {
-                    self.focus_window_at((self.focused_index + 1) % count);
+                    self.focus_window_at(windows[(focused_position + 1) % count].0);
                     self.relayout();
                 }
             }
@@ -950,36 +1109,36 @@ impl Alpenglowed {
             | CompLayoutAction::MoveUp
             | CompLayoutAction::PreviousDisplay => {
                 if count > 0 {
-                    let prev = if self.focused_index == 0 {
+                    let prev = if focused_position == 0 {
                         count - 1
                     } else {
-                        self.focused_index - 1
+                        focused_position - 1
                     };
-                    self.focus_window_at(prev);
+                    self.focus_window_at(windows[prev].0);
                     self.relayout();
                 }
             }
             CompLayoutAction::FocusFirst => {
                 if count > 0 {
-                    self.focus_window_at(0);
+                    self.focus_window_at(windows[0].0);
                     self.relayout();
                 }
             }
             CompLayoutAction::FocusLast => {
                 if count > 0 {
-                    self.focus_window_at(count - 1);
+                    self.focus_window_at(windows[count - 1].0);
                     self.relayout();
                 }
             }
             CompLayoutAction::CloseFocused => {
-                if let Some(win) = windows.get(self.focused_index) {
+                if let Some(win) = &focused {
                     if let Some(toplevel) = win.toplevel() {
                         toplevel.send_close();
                     }
                 }
             }
             CompLayoutAction::ToggleFloat => {
-                if let Some(win) = windows.get(self.focused_index) {
+                if let Some(win) = &focused {
                     if let Some(toplevel) = win.toplevel() {
                         let surf = toplevel.wl_surface().clone();
                         if let Some(pos) = self.floating_surfaces.iter().position(|s| s == &surf) {
@@ -1002,7 +1161,7 @@ impl Alpenglowed {
                     CompLayoutAction::NudgeDown => (0, 24),
                     _ => (0, 0),
                 };
-                if let Some(win) = windows.get(self.focused_index).cloned() {
+                if let Some(win) = focused {
                     if let Some(loc) = self.space.element_location(&win) {
                         self.space.map_element(win, (loc.x + dx, loc.y + dy), true);
                         self.queue_redraw();
@@ -1049,8 +1208,7 @@ impl Alpenglowed {
                 self.relayout();
             }
             CompIpcCommand::FocusWindow(id) => {
-                let idx = id.saturating_sub(1);
-                self.focus_window_at(idx);
+                self.focus_window_at(id);
                 self.relayout();
             }
             CompIpcCommand::Layout(action) => {
@@ -1061,10 +1219,13 @@ impl Alpenglowed {
                     self.spawn_tinycast_bar();
                 }
                 "terminal" => {
-                    let _ = Command::new("foot")
+                    if let Ok(child) = Command::new("foot")
                         .spawn()
                         .or_else(|_| Command::new("alacritty").spawn())
-                        .or_else(|_| Command::new("kitty").spawn());
+                        .or_else(|_| Command::new("kitty").spawn())
+                    {
+                        reap_child(child);
+                    }
                 }
                 "logout" => {
                     self.loop_signal.stop();
@@ -1083,7 +1244,9 @@ impl Alpenglowed {
         if let Some(ref ipc) = self.ipc_socket_path {
             cmd.env("ALPENGLOW_SESSION_CONTROL", ipc);
         }
-        let _ = cmd.spawn();
+        if let Ok(child) = cmd.spawn() {
+            reap_child(child);
+        }
     }
 
     fn init_ipc_socket(event_loop: &mut EventLoop<'static, Self>) -> Option<PathBuf> {
@@ -1099,19 +1262,38 @@ impl Alpenglowed {
             });
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).ok()?;
-        let _ = listener.set_nonblocking(true);
+        listener.set_nonblocking(true).ok()?;
         std::env::set_var("ALPENGLOW_SESSION_CONTROL", &path);
 
+        let handle = event_loop.handle();
         let _ = event_loop.handle().insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
-            |_, listener, state| {
-                while let Ok((mut stream, _)) = listener.accept() {
-                    let mut buf = String::new();
-                    if stream.read_to_string(&mut buf).is_ok() {
-                        if let Some(cmd) = parse_ipc_json(&buf) {
-                            state.handle_ipc_command(cmd);
-                        }
+            move |_, listener, _| {
+                // Bound accept work per dispatch; each client gets its own
+                // nonblocking source, so an idle peer cannot stall Wayland.
+                for _ in 0..16 {
+                    let Ok((stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if stream.set_nonblocking(true).is_err() {
+                        continue;
                     }
+                    let mut line = crate::ipc::IpcLine::default();
+                    let _ = handle.insert_source(
+                        Generic::new(stream, Interest::READ, Mode::Level),
+                        move |_, stream, state| {
+                            match line.read(&mut &**stream) {
+                                Ok(None) => return Ok(PostAction::Continue),
+                                Ok(Some(payload)) => {
+                                    if let Some(cmd) = parse_ipc_json(&payload) {
+                                        state.handle_ipc_command(cmd);
+                                    }
+                                }
+                                Err(_) => {}
+                            }
+                            Ok(PostAction::Remove)
+                        },
+                    );
                 }
                 Ok(PostAction::Continue)
             },
@@ -1183,6 +1365,12 @@ pub struct ClientState {
     pub compositor_state: CompositorClientState,
 }
 
+fn reap_child(
+    mut child: Child,
+) -> std::thread::JoinHandle<std::io::Result<std::process::ExitStatus>> {
+    std::thread::spawn(move || child.wait())
+}
+
 impl ClientData for ClientState {
     fn initialized(&self, _client_id: ClientId) {}
     fn disconnected(&self, _client_id: ClientId, _reason: DisconnectReason) {}
@@ -1222,6 +1410,36 @@ mod tests {
             parse_ipc_json(r#"{"kind":"desktop_action","action":"apps"}"#),
             Some(CompIpcCommand::DesktopAction("apps".to_string()))
         );
+    }
+
+    #[test]
+    fn child_reaper_waits_and_collects_exit_status() {
+        let child = Command::new("/bin/sh")
+            .args(["-c", "exit 7"])
+            .spawn()
+            .unwrap();
+        assert_eq!(reap_child(child).join().unwrap().unwrap().code(), Some(7));
+    }
+
+    #[test]
+    fn niri_rectangles_resolve_sparse_window_ids_not_positions() {
+        let cols = vec![
+            CompNiriColumn {
+                width: CompColumnWidth::OneHalf,
+                window_indices: vec![10, 42],
+            },
+            CompNiriColumn {
+                width: CompColumnWidth::Full,
+                window_indices: vec![99],
+            },
+        ];
+        let (rects, viewport) = compute_niri_strip_rects((0, 0, 1200, 800), &cols, 99, 0);
+        assert_eq!(
+            rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+            vec![10, 42, 99]
+        );
+        assert_eq!(viewport, 600);
+        assert_eq!(rects[2].1, (0, 0, 1200, 800));
     }
 
     #[test]
