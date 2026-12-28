@@ -854,6 +854,7 @@ impl LayoutState {
         self.ensure_focused_column_visible(self.gap);
     }
 
+    #[cfg(any(feature = "compositor", test))]
     pub fn split_next(&mut self, title: String) -> usize {
         if self.find(self.focused).is_none() {
             self.focus_first();
