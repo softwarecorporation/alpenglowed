@@ -726,7 +726,9 @@ impl Alpenglowed {
         seat.add_pointer();
 
         let socket_name = Self::init_socket(event_loop, display);
-        let ipc_socket_path = Self::init_ipc_socket(event_loop);
+        let ipc_socket_path = Self::init_ipc_socket(event_loop)
+            .inspect_err(|error| tracing::warn!(%error, "session control socket unavailable"))
+            .ok();
 
         let initial_mode = std::env::var("ALPENGLOWED_MODE")
             .ok()
@@ -1110,15 +1112,15 @@ impl Alpenglowed {
         Ok(())
     }
 
-    fn init_ipc_socket(event_loop: &mut EventLoop<'static, Self>) -> Option<PathBuf> {
+    fn init_ipc_socket(event_loop: &mut EventLoop<'static, Self>) -> std::io::Result<PathBuf> {
         let requested = std::env::var_os("ALPENGLOW_SESSION_CONTROL").map(PathBuf::from);
         // Even if setup fails, our children must not control the parent session.
         std::env::remove_var("ALPENGLOW_SESSION_CONTROL");
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let (listener, path) = crate::ipc::bind_session(requested, &runtime).ok()?;
-        listener.set_nonblocking(true).ok()?;
+        let (listener, path) = crate::ipc::bind_session(requested, &runtime)?;
+        listener.set_nonblocking(true)?;
 
         let handle = event_loop.handle();
         let registration = event_loop.handle().insert_source(
@@ -1158,9 +1160,9 @@ impl Alpenglowed {
                 Ok(PostAction::Continue)
             },
         );
-        registration.ok()?;
+        registration.map_err(|err| err.error)?;
         std::env::set_var("ALPENGLOW_SESSION_CONTROL", &path);
-        Some(path)
+        Ok(path)
     }
 
     /// Listen, and hand every readable client fd back to wayland-server.
