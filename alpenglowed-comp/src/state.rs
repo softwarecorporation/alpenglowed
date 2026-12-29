@@ -405,10 +405,14 @@ pub fn compute_window_rects(
         return Vec::new();
     }
     let (wx, wy, ww, wh) = workarea;
-    let inner_x = wx + gap;
-    let inner_y = wy + gap;
-    let inner_w = (ww - gap * 2).max(120);
-    let inner_h = (wh - gap * 2).max(90);
+    let inset_area = || {
+        (
+            wx + gap,
+            wy + gap,
+            (ww - gap * 2).max(120),
+            (wh - gap * 2).max(90),
+        )
+    };
 
     match mode {
         CompWindowMode::NiriStrip => {
@@ -421,10 +425,9 @@ pub fn compute_window_rects(
             let (rects, _) = compute_niri_strip_rects(workarea, &cols, Some(count - 1), 0, gap);
             rects.into_iter().map(|(_, r)| r).collect()
         }
-        CompWindowMode::Monocle => (0..count)
-            .map(|_| (inner_x, inner_y, inner_w, inner_h))
-            .collect(),
+        CompWindowMode::Monocle => vec![inset_area(); count],
         CompWindowMode::Center => {
+            let (inner_x, inner_y, inner_w, inner_h) = inset_area();
             let cw = ((inner_w as f64) * 0.78).round() as i32;
             let ch = ((inner_h as f64) * 0.78).round() as i32;
             let cx = inner_x + (inner_w - cw) / 2;
@@ -432,6 +435,7 @@ pub fn compute_window_rects(
             (0..count).map(|_| (cx, cy, cw, ch)).collect()
         }
         CompWindowMode::Floating | CompWindowMode::Stack => {
+            let (inner_x, inner_y, inner_w, inner_h) = inset_area();
             let step = if matches!(mode, CompWindowMode::Stack) {
                 24
             } else {
@@ -446,57 +450,73 @@ pub fn compute_window_rects(
                 })
                 .collect()
         }
-        CompWindowMode::Grid => {
-            let cols = (count as f64).sqrt().ceil().max(1.0) as usize;
-            let rows = count.div_ceil(cols).max(1);
-            let cell_w = ((inner_w - gap * (cols as i32 - 1).max(0)) / cols as i32).max(80);
-            let cell_h = ((inner_h - gap * (rows as i32 - 1).max(0)) / rows as i32).max(60);
-            (0..count)
-                .map(|i| {
-                    let col = (i % cols) as i32;
-                    let row = (i / cols) as i32;
-                    (
-                        inner_x + col * (cell_w + gap),
-                        inner_y + row * (cell_h + gap),
-                        cell_w,
-                        cell_h,
-                    )
-                })
-                .collect()
-        }
-        CompWindowMode::Tiling => {
-            if count == 1 {
-                return vec![(inner_x, inner_y, inner_w, inner_h)];
+        CompWindowMode::Grid | CompWindowMode::Tiling => {
+            let horizontal = (wx, ww, 80);
+            let vertical = (wy, wh, 60);
+            let gap = gap.max(0);
+            let fit_axis = |(origin, span, minimum): (i32, i32, i32), slots: usize| {
+                // Reserve a pixel per slot where possible, then shrink internal gaps
+                // before giving up the preferred window size.
+                let n = slots as i32;
+                let inset = gap.min((span - n).max(0) / 2);
+                let length = (span - inset * 2).max(1);
+                let spare = (length - minimum.saturating_mul(n)).max(0);
+                let spacing = gap.min(spare / (n - 1).max(1));
+                (origin + inset, length, spacing)
+            };
+            let cells = |axis, slots: usize| {
+                let (start, length, spacing) = fit_axis(axis, slots);
+                let pixels = length - spacing * (slots as i32 - 1);
+                let cell = move |i: usize| {
+                    // Divide edges, not sizes, so no remainder is lost at the far edge.
+                    let edge = |j: usize| (j as i64 * i64::from(pixels) / slots as i64) as i32;
+                    let offset = edge(i);
+                    let size = (edge(i + 1) - offset).max(1);
+                    (start + offset + i as i32 * spacing, size)
+                };
+                ((start, length), cell)
+            };
+
+            if mode == CompWindowMode::Grid || count == 1 {
+                let cols = (count as f64).sqrt().ceil() as usize;
+                let (_, column) = cells(horizontal, cols);
+                let (_, row) = cells(vertical, count.div_ceil(cols));
+                return (0..count)
+                    .map(|i| {
+                        let (x, w) = column(i % cols);
+                        let (y, h) = row(i / cols);
+                        (x, y, w, h)
+                    })
+                    .collect();
             }
-            let ratio = master_ratio.clamp(0.2, 0.8);
-            let stack_count = (count - 1) as i32;
-            let mut out = Vec::with_capacity(count);
-            if master_axis_row {
-                let master_w = (((inner_w - gap) as f64) * ratio).round() as i32;
-                let stack_w = (inner_w - gap - master_w).max(80);
-                out.push((inner_x, inner_y, master_w.max(80), inner_h));
-                let stack_h = ((inner_h - gap * (stack_count - 1).max(0)) / stack_count).max(60);
-                for i in 0..stack_count {
-                    out.push((
-                        inner_x + master_w + gap,
-                        inner_y + i * (stack_h + gap),
-                        stack_w,
-                        stack_h,
-                    ));
-                }
+
+            // Lay out a vertical stack, transposing the axes for a horizontal one.
+            let (main, cross) = if master_axis_row {
+                (horizontal, vertical)
             } else {
-                let master_h = (((inner_h - gap) as f64) * ratio).round() as i32;
-                let stack_h = (inner_h - gap - master_h).max(60);
-                out.push((inner_x, inner_y, inner_w, master_h.max(60)));
-                let stack_w = ((inner_w - gap * (stack_count - 1).max(0)) / stack_count).max(80);
-                for i in 0..stack_count {
-                    out.push((
-                        inner_x + i * (stack_w + gap),
-                        inner_y + master_h + gap,
-                        stack_w,
-                        stack_h,
-                    ));
+                (vertical, horizontal)
+            };
+            let rect = |x, y, w, h| {
+                if master_axis_row {
+                    (x, y, w, h)
+                } else {
+                    (y, x, h, w)
                 }
+            };
+            let (x, width, spacing) = fit_axis(main, 2);
+            let ((y, height), row) = cells(cross, count - 1);
+            let pixels = width - spacing;
+            let minimum = main.2.min(pixels / 2);
+            let ratio = master_ratio.clamp(0.2, 0.8);
+            let master = ((pixels as f64 * ratio).round() as i32).clamp(minimum, pixels - minimum);
+            let stack = (pixels - master).max(1);
+            // Anchor opposite edges so even a one-pixel split keeps both sides visible.
+            let stack_x = x + (width - stack);
+            let mut out = Vec::with_capacity(count);
+            out.push(rect(x, y, master.max(1), height));
+            for i in 0..count - 1 {
+                let (y, h) = row(i);
+                out.push(rect(stack_x, y, stack, h));
             }
             out
         }
@@ -1447,6 +1467,72 @@ mod tests {
         let monocle = compute_window_rects(CompWindowMode::Monocle, workarea, 2, true, 0.5, 0);
         assert_eq!(monocle[0], (0, 0, 1200, 800));
         assert_eq!(monocle[1], (0, 0, 1200, 800));
+    }
+
+    #[test]
+    fn deep_tiling_stacks_share_all_pixels_in_either_orientation() {
+        for (row, area, master) in [
+            (true, (0, 0, 1000, 360), (8, 8, 586, 344)),
+            (false, (-45, 32, 360, 1000), (-37, 40, 344, 586)),
+        ] {
+            let rects = compute_window_rects(CompWindowMode::Tiling, area, 8, row, 0.6, 8);
+            assert_eq!(rects.len(), 8);
+            assert_eq!(rects[0], master);
+            let origin = if row { area.1 } else { area.0 };
+            let mut edge = origin + 8;
+            for &(x, y, w, h) in &rects[1..] {
+                let (start, size) = if row { (y, h) } else { (x, w) };
+                assert_eq!(start, edge);
+                assert!((49..=50).contains(&size));
+                edge += size;
+            }
+            assert_eq!(edge, origin + 360 - 8);
+        }
+    }
+
+    #[test]
+    fn narrow_master_splits_shrink_the_gap_before_the_windows() {
+        for ratio in [0.2, 0.8] {
+            let mode = CompWindowMode::Tiling;
+            assert_eq!(
+                compute_window_rects(mode, (-50, 30, 180, 200), 3, true, ratio, 8),
+                [(-42, 38, 80, 184), (42, 38, 80, 88), (42, 134, 80, 88)]
+            );
+            assert_eq!(
+                compute_window_rects(mode, (30, -50, 200, 132), 3, false, ratio, 8),
+                [(38, -42, 184, 58), (38, 16, 88, 58), (134, 16, 88, 58)]
+            );
+        }
+    }
+
+    #[test]
+    fn grid_fits_each_axis_independently_with_a_partial_last_row() {
+        let rects =
+            compute_window_rects(CompWindowMode::Grid, (-100, 20, 258, 125), 5, true, 0.5, 8);
+        assert_eq!(rects.len(), 5);
+        let first_h = rects[0].3;
+        assert!((54..=55).contains(&first_h));
+        for (i, &(x, y, w, h)) in rects.iter().enumerate() {
+            assert_eq!((x, w), ([-92, -11, 70][i % 3], 80));
+            if i < 3 {
+                assert_eq!((y, h), (28, first_h));
+            } else {
+                assert_eq!((y, y + h), (28 + first_h, 137));
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_workareas_keep_each_tile_on_a_visible_pixel() {
+        let area = (-10, 3, 1, 1);
+        for mode in [CompWindowMode::Tiling, CompWindowMode::Grid] {
+            for count in [1, 8] {
+                assert_eq!(
+                    compute_window_rects(mode, area, count, true, 0.5, 8),
+                    vec![area; count]
+                );
+            }
+        }
     }
 
     #[test]
