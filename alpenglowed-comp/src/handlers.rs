@@ -311,6 +311,7 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        self.interrupt_snap_for_toplevel(&surface);
         self.set_fullscreen(
             &surface,
             true,
@@ -320,6 +321,7 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.interrupt_snap_for_toplevel(&surface);
         self.set_fullscreen(&surface, false, None);
         self.relayout();
     }
