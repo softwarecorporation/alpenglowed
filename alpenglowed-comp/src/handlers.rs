@@ -40,7 +40,20 @@ use smithay::{
     },
 };
 
-use crate::state::{Alpenglowed, ClientState};
+use crate::state::{surface_mapped, Alpenglowed, ClientState};
+
+impl Alpenglowed {
+    fn repair_keyboard_focus(&mut self) {
+        if self
+            .seat
+            .get_keyboard()
+            .and_then(|keyboard| keyboard.current_focus())
+            .is_some_and(|focus| !self.can_focus_surface(&focus))
+        {
+            self.sync_keyboard_focus(false);
+        }
+    }
+}
 
 impl CompositorHandler for Alpenglowed {
     fn compositor_state(&mut self) -> &mut CompositorState {
@@ -59,51 +72,49 @@ impl CompositorHandler for Alpenglowed {
             while let Some(parent) = get_parent(&root) {
                 root = parent;
             }
-            if let Some(window) = self
-                .space
-                .elements()
-                .find(|w| {
-                    w.toplevel()
-                        .map(|t| t.wl_surface() == &root)
-                        .unwrap_or(false)
-                })
-                .cloned()
+            if let Some((id, window)) = self
+                .windows
+                .iter()
+                .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
+                // A new toplevel is selected before it commits its first buffer.
+                let was_mapped = !window.bbox().is_empty();
                 window.on_commit();
+                let mapped = !window.bbox().is_empty();
+                if *id == self.focused_index && mapped != was_mapped {
+                    self.sync_keyboard_focus(mapped);
+                }
             }
         }
 
         // Arrange any layer surface on commit and send initial configure if needed.
-        let output = self.space.outputs().next().cloned();
-        if let Some(output) = output {
-            let mut initial_layer_configure = None;
-            let mut workarea_changed = false;
-            {
-                let mut map = layer_map_for_output(&output);
-                let found_layer = map.layers().find(|l| l.wl_surface() == surface).cloned();
-                if let Some(layer) = found_layer {
-                    let initial_sent =
-                        smithay::wayland::compositor::with_states(surface, |states| {
-                            states
-                                .data_map
-                                .get::<LayerSurfaceData>()
-                                .map(|d| d.lock().unwrap().initial_configure_sent)
-                                .unwrap_or(true)
-                        });
-                    let previous = map.non_exclusive_zone();
-                    map.arrange();
-                    workarea_changed = map.non_exclusive_zone() != previous;
-                    if !initial_sent {
-                        initial_layer_configure = Some(layer.layer_surface().clone());
-                    }
-                }
+        let layer_commit = self.space.outputs().find_map(|output| {
+            let mut map = layer_map_for_output(output);
+            let layer = map.layers().find(|l| l.wl_surface() == surface).cloned()?;
+            let previous = map.non_exclusive_zone();
+            map.arrange();
+            Some((layer, map.non_exclusive_zone() != previous))
+        });
+        if let Some((layer, workarea_changed)) = layer_commit {
+            let initial_sent = smithay::wayland::compositor::with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .map(|d| d.lock().unwrap().initial_configure_sent)
+                    .unwrap_or(true)
+            });
+            if !initial_sent {
+                layer.layer_surface().send_configure();
             }
-            if let Some(layer_surface) = &initial_layer_configure {
-                layer_surface.send_configure();
-            }
-            if initial_layer_configure.is_some() || workarea_changed {
+            if !initial_sent || workarea_changed {
                 self.relayout();
+            } else {
+                // Mapping, unmapping and interactivity changes need not resize the workarea.
+                self.sync_keyboard_focus(false);
             }
+        } else if !surface_mapped(surface) {
+            // A popup or desynchronized child can unmap without a layer commit.
+            self.repair_keyboard_focus();
         }
 
         // A newly mapped toplevel has to be told a size before it will draw.
@@ -134,6 +145,11 @@ impl CompositorHandler for Alpenglowed {
 
         self.popups.commit(surface);
         self.queue_redraw();
+    }
+
+    fn destroyed(&mut self, _surface: &WlSurface) {
+        // A focused subsurface can disappear without destroying its layer role.
+        self.repair_keyboard_focus();
     }
 }
 
@@ -175,16 +191,15 @@ impl WlrLayerShellHandler for Alpenglowed {
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        let output = self.space.outputs().next().cloned();
-        if let Some(output) = output {
-            let mut map = layer_map_for_output(&output);
+        for output in self.space.outputs() {
+            let mut map = layer_map_for_output(output);
             let found = map
                 .layers()
                 .find(|l| l.layer_surface() == &surface)
                 .cloned();
             if let Some(layer) = found {
                 map.unmap_layer(&layer);
-                map.arrange();
+                break;
             }
         }
         self.relayout();
@@ -212,8 +227,7 @@ impl XdgShellHandler for Alpenglowed {
         self.next_window_id += 1;
         self.windows.push((id, window.clone()));
         self.space.map_element(window, loc, true);
-        self.focused_index = id;
-        self.relayout();
+        self.relayout_with_focus(Some(id));
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -224,6 +238,8 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.popups.cleanup();
+        self.repair_keyboard_focus();
         self.queue_redraw();
     }
 
@@ -257,10 +273,14 @@ impl XdgShellHandler for Alpenglowed {
             surface.send_popup_done();
             return;
         }
-        let popup = PopupKind::Xdg(surface);
+        let popup = PopupKind::Xdg(surface.clone());
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
+        if !self.can_focus_surface(&root) {
+            surface.send_popup_done();
+            return;
+        }
         match self.popups.grab_popup(root, popup, &self.seat, serial) {
             Ok(grab) => {
                 if let Some(keyboard) = self.seat.get_keyboard() {
