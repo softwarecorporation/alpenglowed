@@ -799,16 +799,6 @@ impl Plugin for LayoutPlugin {
                 LayoutAction::ToggleFullscreen,
             ),
             (
-                "Window: Next Display",
-                "window management (display)",
-                LayoutAction::NextDisplay,
-            ),
-            (
-                "Window: Previous Display",
-                "window management (display)",
-                LayoutAction::PreviousDisplay,
-            ),
-            (
                 "Niri: Focus Column Left",
                 "niri scrollable strip",
                 LayoutAction::FocusColumnLeft,
@@ -3345,6 +3335,8 @@ mod tests {
     fn layout_plugin_finds_fractional_snaps_rooms_and_viewport_actions() {
         let matcher = SkimMatcherV2::default();
         for (query, action) in [
+            ("focus next window", LayoutAction::FocusNext),
+            ("focus previous window", LayoutAction::FocusPrevious),
             ("snap top left quarter", LayoutAction::SnapTopLeft),
             ("snap top right quarter", LayoutAction::SnapTopRight),
             ("snap bottom left quarter", LayoutAction::SnapBottomLeft),
