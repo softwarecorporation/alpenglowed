@@ -16,7 +16,7 @@ use smithay::{
     output::Output,
     reexports::wayland_server::{
         protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
-        Client,
+        Client, Resource,
     },
     utils::Serial,
     wayland::{
@@ -77,6 +77,7 @@ impl CompositorHandler for Alpenglowed {
         let output = self.space.outputs().next().cloned();
         if let Some(output) = output {
             let mut initial_layer_configure = None;
+            let mut workarea_changed = false;
             {
                 let mut map = layer_map_for_output(&output);
                 let found_layer = map.layers().find(|l| l.wl_surface() == surface).cloned();
@@ -89,14 +90,18 @@ impl CompositorHandler for Alpenglowed {
                                 .map(|d| d.lock().unwrap().initial_configure_sent)
                                 .unwrap_or(true)
                         });
+                    let previous = map.non_exclusive_zone();
                     map.arrange();
+                    workarea_changed = map.non_exclusive_zone() != previous;
                     if !initial_sent {
                         initial_layer_configure = Some(layer.layer_surface().clone());
                     }
                 }
             }
-            if let Some(layer_surface) = initial_layer_configure {
+            if let Some(layer_surface) = &initial_layer_configure {
                 layer_surface.send_configure();
+            }
+            if initial_layer_configure.is_some() || workarea_changed {
                 self.relayout();
             }
         }
@@ -218,6 +223,10 @@ impl XdgShellHandler for Alpenglowed {
         self.queue_redraw();
     }
 
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
+        self.queue_redraw();
+    }
+
     fn reposition_request(
         &mut self,
         surface: PopupSurface,
@@ -232,14 +241,27 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+        // Smithay checks popup nesting, but does not check who received the press.
+        // A submenu may reuse its parent's serial while that client retains focus.
+        let client = surface.wl_surface().id();
+        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
+            || !self.last_press.as_ref().is_some_and(|(press, target)| {
+                *press == serial && target.is_alive() && target.id().same_client_as(&client)
+            })
+            || !self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .is_some_and(|focus| focus.id().same_client_as(&client))
+        {
+            surface.send_popup_done();
             return;
-        };
+        }
         let popup = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
-        match self.popups.grab_popup(root, popup, &seat, serial) {
+        match self.popups.grab_popup(root, popup, &self.seat, serial) {
             Ok(grab) => {
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
@@ -254,7 +276,6 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.floating_surfaces.retain(|s| s != surface.wl_surface());
         let window = self
             .windows
             .iter()
@@ -300,6 +321,9 @@ impl SeatHandler for Alpenglowed {
     }
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.last_press = self.last_press.take().filter(|(_, target)| {
+            focused.is_some_and(|focus| target.id().same_client_as(&focus.id()))
+        });
         let Some(surface) = focused else {
             return;
         };
