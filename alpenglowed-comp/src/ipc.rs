@@ -1,6 +1,39 @@
 use std::io::{self, Read};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
+
+/// A nested compositor inherits the parent's address. Bind atomically and never
+/// unlink an existing socket (or any other file) to claim its name.
+pub fn bind_session(
+    requested: Option<PathBuf>,
+    runtime: &Path,
+) -> io::Result<(UnixListener, PathBuf)> {
+    if let Some(path) = requested {
+        match UnixListener::bind(&path) {
+            Ok(listener) => return Ok((listener, path)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let dir = runtime.join("alpenglowed");
+    std::fs::create_dir_all(&dir)?;
+    let pid = std::process::id();
+    let mut path = dir.join(format!("session-{pid}.sock"));
+    // A previous login may have left a socket with this PID behind.
+    let mut suffix = 0;
+    loop {
+        match UnixListener::bind(&path) {
+            Ok(listener) => return Ok((listener, path)),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                suffix += 1;
+                path = dir.join(format!("session-{pid}-{suffix}.sock"));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct IpcLine {
@@ -48,6 +81,30 @@ impl IpcLine {
 mod tests {
     use super::*;
     use std::{io::Write, os::unix::net::UnixStream};
+
+    #[test]
+    fn nested_sessions_leave_the_parent_listener_reachable() {
+        let dir = std::env::temp_dir().join(format!("alp-ipc-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let requested = dir.join("parent.sock");
+        let (parent, path) = bind_session(Some(requested.clone()), &dir).unwrap();
+        assert_eq!(path, requested);
+        let (child, nested) = bind_session(Some(path.clone()), &dir).unwrap();
+        assert_ne!(path, nested);
+        for (listener, address, payload) in [(parent, path, "parent"), (child, nested, "child")] {
+            let mut client = UnixStream::connect(&address).unwrap();
+            writeln!(client, "{payload}").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            assert_eq!(
+                IpcLine::default().read(&mut server).unwrap(),
+                Some(format!("{payload}\n"))
+            );
+            std::fs::remove_file(address).unwrap();
+        }
+        std::fs::remove_dir(dir.join("alpenglowed")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn newline_completes_without_client_closing() {
