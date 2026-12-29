@@ -7,7 +7,6 @@
 
 use std::{
     cell::Cell,
-    io::Write,
     path::PathBuf,
     process::{Child, Command},
     sync::Arc,
@@ -282,54 +281,26 @@ pub enum CompIpcCommand {
     DesktopAction(String),
 }
 
-fn extract_json_str<'a>(json: &'a str, key: &str) -> Option<&'a str> {
-    let pattern = format!("\"{key}\"");
-    let key_pos = json.find(&pattern)?;
-    let after_key = &json[key_pos + pattern.len()..];
-    let colon_pos = after_key.find(':')?;
-    let after_colon = after_key[colon_pos + 1..].trim_start();
-    let stripped = after_colon.strip_prefix('"')?;
-    let end_quote = stripped.find('"')?;
-    Some(&stripped[..end_quote])
-}
-
-fn extract_json_usize(json: &str, key: &str) -> Option<usize> {
-    let pattern = format!("\"{key}\"");
-    let key_pos = json.find(&pattern)?;
-    let after_key = &json[key_pos + pattern.len()..];
-    let colon_pos = after_key.find(':')?;
-    let after_colon = after_key[colon_pos + 1..].trim_start();
-    let digits: String = after_colon
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse().ok()
-}
-
 pub fn parse_ipc_json(payload: &str) -> Option<CompIpcCommand> {
-    let kind = extract_json_str(payload, "type").or_else(|| extract_json_str(payload, "kind"))?;
+    let request: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let kind = request
+        .get("type")
+        .or_else(|| request.get("kind"))?
+        .as_str()?;
     match kind {
-        "set_window_mode" => {
-            let mode_str = extract_json_str(payload, "mode")?;
-            Some(CompIpcCommand::SetWindowMode(CompWindowMode::from_label(
-                mode_str,
-            )?))
-        }
+        "set_window_mode" => Some(CompIpcCommand::SetWindowMode(CompWindowMode::from_label(
+            request["mode"].as_str()?,
+        )?)),
         "cycle_window_mode" => Some(CompIpcCommand::CycleWindowMode),
-        "focus_window" => {
-            let id = extract_json_usize(payload, "id")?;
-            Some(CompIpcCommand::FocusWindow(id))
-        }
-        "layout" => {
-            let action_str = extract_json_str(payload, "action")?;
-            Some(CompIpcCommand::Layout(CompLayoutAction::from_label(
-                action_str,
-            )?))
-        }
-        "desktop_action" => {
-            let action = extract_json_str(payload, "action")?.to_string();
-            Some(CompIpcCommand::DesktopAction(action))
-        }
+        "focus_window" => Some(CompIpcCommand::FocusWindow(
+            request["id"].as_u64()?.try_into().ok()?,
+        )),
+        "layout" => Some(CompIpcCommand::Layout(CompLayoutAction::from_label(
+            request["action"].as_str()?,
+        )?)),
+        "desktop_action" => Some(CompIpcCommand::DesktopAction(
+            request["action"].as_str()?.to_owned(),
+        )),
         _ => None,
     }
 }
@@ -1120,47 +1091,10 @@ impl Alpenglowed {
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
         let (listener, path) = crate::ipc::bind_session(requested, &runtime)?;
-        listener.set_nonblocking(true)?;
-
-        let handle = event_loop.handle();
-        let registration = event_loop.handle().insert_source(
-            Generic::new(listener, Interest::READ, Mode::Level),
-            move |_, listener, _| {
-                // Bound accept work per dispatch; each client gets its own
-                // nonblocking source, so an idle peer cannot stall Wayland.
-                for _ in 0..16 {
-                    let Ok((stream, _)) = listener.accept() else {
-                        break;
-                    };
-                    if stream.set_nonblocking(true).is_err() {
-                        continue;
-                    }
-                    let mut line = crate::ipc::IpcLine::default();
-                    let _ = handle.insert_source(
-                        Generic::new(stream, Interest::READ, Mode::Level),
-                        move |_, stream, state| {
-                            let result = match line.read(&mut &**stream) {
-                                Ok(None) => return Ok(PostAction::Continue),
-                                Ok(Some(payload)) => parse_ipc_json(&payload)
-                                    .ok_or_else(|| "invalid command".to_string())
-                                    .and_then(|cmd| state.handle_ipc_command(cmd)),
-                                Err(e) => Err(e.to_string()),
-                            };
-                            // A disconnected or stalled client must not stall other Wayland events.
-                            let mut peer = &**stream;
-                            if let Err(error) = result {
-                                let _ = writeln!(peer, "error: {error}");
-                            } else {
-                                let _ = peer.write_all(b"ok\n");
-                            }
-                            Ok(PostAction::Remove)
-                        },
-                    );
-                }
-                Ok(PostAction::Continue)
-            },
-        );
-        registration.map_err(|err| err.error)?;
+        crate::ipc::listen(event_loop, listener, |state, payload| {
+            let command = parse_ipc_json(payload).ok_or_else(|| "invalid command".to_string())?;
+            state.handle_ipc_command(command)
+        })?;
         std::env::set_var("ALPENGLOW_SESSION_CONTROL", &path);
         Ok(path)
     }
@@ -1426,6 +1360,26 @@ mod tests {
             parse_ipc_json(r#"{"kind":"desktop_action","action":"apps"}"#),
             Some(CompIpcCommand::DesktopAction("apps".to_string()))
         );
+    }
+
+    #[test]
+    fn session_commands_only_read_top_level_fields() {
+        assert_eq!(
+            parse_ipc_json(r#"{"kind":"desktop_action","action":"type","x":"cycle_window_mode"}"#),
+            Some(CompIpcCommand::DesktopAction("type".to_string()))
+        );
+        assert_eq!(
+            parse_ipc_json(
+                r#"{"nested":{"type":"cycle_window_mode"},"kind":"focus_window","id":7}"#
+            ),
+            Some(CompIpcCommand::FocusWindow(7))
+        );
+        assert_eq!(
+            parse_ipc_json(r#"{"x":"kind","y":"cycle_window_mode"}"#),
+            None
+        );
+        assert_eq!(parse_ipc_json(r#"{"type":"focus_window","id":2.5}"#), None);
+        assert_eq!(parse_ipc_json(r#"{"type":"cycle_window_mode""#), None);
     }
 
     #[test]

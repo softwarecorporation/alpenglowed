@@ -18,6 +18,7 @@ udev = [
 ]
 
 [dependencies]
+serde_json = "1"
 smithay = { version = "0.7", default-features = false, features = [
   "wayland_frontend",
   "desktop",
