@@ -10,14 +10,13 @@ mod config;
 mod de;
 #[allow(dead_code)]
 mod icons;
-#[allow(dead_code)]
 mod layout;
 mod notifications;
-#[allow(dead_code)]
 mod plugin;
 mod role;
 mod runner;
 mod session;
+mod shell;
 #[allow(dead_code)]
 mod status_item;
 #[allow(dead_code)]
@@ -27,11 +26,11 @@ use crepuscularity_core::context::{TemplateContext, TemplateValue};
 use crepuscularity_gpui::prelude::*;
 use crepuscularity_gpui::{
     actions, font, size, AnyWindowHandle, Div, EventEmitter, FocusHandle, Font, KeyBinding,
-    KeyDownEvent, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    KeyDownEvent, Pixels, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
     WindowOptions,
 };
 use crepuscularity_web::render_component_file_to_html;
-use layout::LayoutState;
+use layout::{Axis, LayoutChildView, LayoutState, LayoutView, LayoutWindowView};
 use plugin::{PluginAction, WindowTarget};
 use runner::{Runner, WindowMode};
 use std::borrow::Cow;
@@ -45,6 +44,8 @@ fn ui_font() -> Font {
     font("Geist")
 }
 
+const ACCENT: u32 = 0x33ccff;
+const ACCENT_DIM: u32 = 0x123142;
 const SURFACE: u32 = 0x161618;
 const SURFACE_2: u32 = 0x1e1e22;
 const SURFACE_3: u32 = 0x28282d;
@@ -666,9 +667,9 @@ struct DesktopModel {
     external_polybar: bool,
     last_action: String,
     runner: Runner,
-    #[allow(dead_code)]
     session_control: bool,
     launcher: Option<AnyWindowHandle>,
+    settings: Option<AnyWindowHandle>,
     active_category: BarCategory,
     view_mode: ViewMode,
     offsets: RowOffsets,
@@ -679,11 +680,9 @@ struct DesktopModel {
     selected_action: usize,
     history: QueryHistory,
     browser: plugin::BrowserTransportState,
-    browser_page: browser::InternalBrowserPage,
     browser_engine: browser::BrowserEngineStatus,
     notifications: notifications::NotificationState,
     terminal: Option<terminal::TerminalConsole>,
-    terminal_open: bool,
     role: role::SessionRole,
     #[cfg(feature = "compositor")]
     compositor_events: Option<std::sync::mpsc::Receiver<compositor::CompositorEvent>>,
@@ -711,16 +710,8 @@ impl DesktopModel {
             std::sync::mpsc::Sender<compositor::CompositorCommand>,
         >,
     ) -> Self {
-        let mut notifications = notifications::NotificationState::new();
-        notifications.start();
-        let initial_category = if options.open_settings {
-            BarCategory::System
-        } else {
-            BarCategory::All
-        };
         let mut browser = plugin::BrowserTransportState::new();
-        let initial_url = "https://docs.rs".to_string();
-        let _ = browser.execute(plugin::BrowserCommand::Navigate(initial_url.clone()));
+        let _ = browser.execute(plugin::BrowserCommand::Navigate("https://docs.rs".into()));
         let mut desktop = Self {
             query: options.initial_query,
             mode: options.mode,
@@ -730,7 +721,6 @@ impl DesktopModel {
                 } else {
                     LayoutState::new()
                 };
-                layout.set_workarea(1440.0, 900.0);
                 layout.set_window_mode(&options.mode);
                 if options.demo_layout && matches!(options.mode, WindowMode::Tiling) {
                     layout.set_window_floating(4, true);
@@ -744,8 +734,9 @@ impl DesktopModel {
             session_control: std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some(),
             role: options.role,
             launcher: None,
-            active_category: initial_category,
-            view_mode: options.initial_view_mode,
+            settings: None,
+            active_category: BarCategory::All,
+            view_mode: ViewMode::Main,
             offsets: RowOffsets::default(),
             pills: Vec::new(),
             selected_pill: 0,
@@ -760,105 +751,73 @@ impl DesktopModel {
             selected_action: 0,
             history: QueryHistory::new(),
             browser,
-            browser_page: browser::load_internal_page(&initial_url),
             browser_engine: browser::detect_browser_engine(),
-            notifications,
+            notifications: notifications::NotificationState::new(),
             terminal: None,
-            terminal_open: matches!(options.initial_view_mode, ViewMode::Terminal),
             #[cfg(feature = "compositor")]
             compositor_events: compositor_rx,
             #[cfg(feature = "compositor")]
             compositor_surfaces: std::collections::HashMap::new(),
         };
-        if desktop.terminal_open {
-            desktop.terminal = terminal::TerminalConsole::spawn();
-            if let Some(ref term) = desktop.terminal {
-                if term.blocks().is_empty() {
-                    term.seed_demo_blocks();
-                }
-            }
-        }
-        desktop.runner.query = desktop.query.clone();
+        desktop.prepare_view(options.initial_view_mode);
         desktop.refresh_runner();
         desktop
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
-        self.query = query.clone();
+        self.query = query;
         self.history.reset_cursor();
-        self.runner.query = match self.view_mode {
-            ViewMode::ClipboardHistory if query.trim().is_empty() => "clipboard".to_string(),
-            ViewMode::FileSearch if !query.trim().starts_with('/') => format!("/{}", query.trim()),
-            _ => query,
-        };
         self.refresh_runner();
         self.changed(cx);
     }
 
-    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+    fn prepare_view(&mut self, mode: ViewMode) {
         self.view_mode = mode;
-        self.show_actions = false;
-        self.show_app_menu = false;
-        self.selected_action = 0;
-        self.active_category = match mode {
-            ViewMode::Main => BarCategory::All,
-            ViewMode::WindowControls => BarCategory::Windows,
-            ViewMode::Browser => BarCategory::All,
-            ViewMode::Terminal => BarCategory::Terminal,
-            ViewMode::ClipboardHistory => BarCategory::Clipboard,
-            ViewMode::FileSearch => BarCategory::All,
-        };
-        self.terminal_open = matches!(mode, ViewMode::Terminal);
-        if self.terminal_open && self.terminal.is_none() {
+        if mode == ViewMode::Terminal && self.terminal.is_none() {
             self.terminal = terminal::TerminalConsole::spawn();
             if let Some(ref term) = self.terminal {
                 if term.blocks().is_empty() {
                     term.seed_demo_blocks();
                 }
+            } else {
+                self.last_action = "Terminal: spawn failed".to_string();
+                self.view_mode = ViewMode::Main;
             }
         }
-        if matches!(mode, ViewMode::Browser) {
-            self.browser_page = browser::load_internal_page(self.browser.active_url());
-        } else {
-            browser::detach_native_webview();
-        }
-        self.query.clear();
-        self.runner.query = match mode {
-            ViewMode::ClipboardHistory => "clipboard".to_string(),
-            ViewMode::FileSearch => "/".to_string(),
-            _ => String::new(),
+        self.active_category = match self.view_mode {
+            ViewMode::WindowControls => BarCategory::Windows,
+            ViewMode::Terminal => BarCategory::Terminal,
+            ViewMode::ClipboardHistory => BarCategory::Clipboard,
+            ViewMode::Main | ViewMode::Browser | ViewMode::FileSearch => BarCategory::All,
         };
-        self.refresh_runner();
-        self.changed(cx);
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.prepare_view(mode);
+        self.show_actions = false;
+        self.show_app_menu = false;
+        self.selected_action = 0;
+        self.set_query(String::new(), cx);
     }
 
     fn set_category(&mut self, category: BarCategory, cx: &mut Context<Self>) {
-        self.active_category = category;
-        self.view_mode = match category {
+        let mode = match category {
             BarCategory::Windows => ViewMode::WindowControls,
             BarCategory::Terminal => ViewMode::Terminal,
             BarCategory::Clipboard => ViewMode::ClipboardHistory,
             _ => ViewMode::Main,
         };
-        self.terminal_open = matches!(category, BarCategory::Terminal);
-        if self.terminal_open && self.terminal.is_none() {
-            self.terminal = terminal::TerminalConsole::spawn();
-            if let Some(ref term) = self.terminal {
-                if term.blocks().is_empty() {
-                    term.seed_demo_blocks();
-                }
-            }
-        }
-        let preset_query = match category {
-            BarCategory::Clipboard => Some("clipboard".to_string()),
-            BarCategory::Notes => Some("note".to_string()),
-            _ => None,
-        };
-        if let Some(q) = preset_query {
-            self.query = q.clone();
-            self.runner.query = q;
-        }
         self.last_action = format!("Category: {}", category.label());
+        self.prepare_view(mode);
+        if mode == ViewMode::Main {
+            self.active_category = category;
+        }
+        match category {
+            BarCategory::Clipboard => self.query = "clipboard".to_string(),
+            BarCategory::Notes => self.query = "note".to_string(),
+            BarCategory::Terminal => self.query.clear(),
+            _ => {}
+        }
         self.refresh_runner();
         self.changed(cx);
     }
@@ -888,6 +847,13 @@ impl DesktopModel {
     }
 
     fn refresh_runner(&mut self) {
+        let query = self.query.trim();
+        self.runner.query = match self.view_mode {
+            ViewMode::ClipboardHistory if query.is_empty() => "clipboard".to_string(),
+            ViewMode::FileSearch if !query.starts_with('/') => format!("/{query}"),
+            ViewMode::Terminal => String::new(),
+            _ => self.query.clone(),
+        };
         let windows = self.focus_targets();
         self.runner.update_with_windows(&windows);
         self.rebuild_pills();
@@ -1483,11 +1449,11 @@ impl DesktopModel {
             "open-browser" => self.set_view_mode(ViewMode::Browser, cx),
             "open-terminal" => self.set_view_mode(ViewMode::Terminal, cx),
             "browser-new-tab" => {
-                self.browser.execute(plugin::BrowserCommand::NewTab);
+                let _ = self.browser.execute(plugin::BrowserCommand::NewTab);
                 self.set_view_mode(ViewMode::Browser, cx);
             }
             "browser-bookmark" => {
-                self.browser.execute(plugin::BrowserCommand::AddBookmark);
+                let _ = self.browser.execute(plugin::BrowserCommand::AddBookmark);
                 self.last_action = format!("Bookmarked {}", self.browser.active_url());
                 self.changed(cx);
             }
@@ -1522,15 +1488,13 @@ impl DesktopModel {
             }
             RoverPillAction::Browser(cmd) => {
                 let _ = self.browser.execute(cmd);
-                let active_url = self.browser.active_url().to_string();
-                self.browser_page = browser::load_internal_page(&active_url);
-                self.last_action = format!("Browser: {active_url}");
+                self.last_action = format!("Browser: {}", self.browser.active_url());
                 self.set_view_mode(ViewMode::Browser, cx);
             }
             RoverPillAction::RunInlineTerminal(cmd) => {
                 self.set_view_mode(ViewMode::Terminal, cx);
                 if !cmd.is_empty() {
-                    self.terminal_write(&cmd);
+                    self.terminal_write(&cmd, cx);
                     self.changed(cx);
                 }
             }
@@ -1559,14 +1523,12 @@ impl DesktopModel {
                 self.mode = self.mode.next();
                 self.layout.set_window_mode(&self.mode);
                 self.set_last_action("Window mode", self.mode.label());
-                let _ = session::dispatch(&session::SessionRequest::CycleWindowMode);
+                // The compositor and shell can start in different modes.
+                let _ =
+                    session::dispatch(&session::SessionRequest::SetWindowMode { mode: self.mode });
             }
             PluginAction::Layout { action } => {
-                if let Some(parsed) = layout::LayoutAction::from_label(action.label()) {
-                    self.layout.apply(&parsed);
-                } else {
-                    self.layout.apply(&action);
-                }
+                self.layout.apply(&action);
                 self.set_last_action(action.title(), self.layout.summary());
                 let _ = session::dispatch(&session::SessionRequest::Layout { action });
             }
@@ -1589,24 +1551,23 @@ impl DesktopModel {
                     },
                 );
             }
-            PluginAction::ToggleSettings => {
-                if self.active_category == BarCategory::System {
-                    self.active_category = BarCategory::All;
-                    self.set_last_action("Settings", "inline view closed");
+            PluginAction::ToggleSettings
+            | PluginAction::OpenSettings
+            | PluginAction::CloseSettings => {
+                let closed = !matches!(action, PluginAction::OpenSettings)
+                    && self.settings.take().is_some_and(|handle| {
+                        handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .is_ok()
+                    });
+                if closed || matches!(action, PluginAction::CloseSettings) {
+                    self.set_last_action("Settings", "closed");
                 } else {
-                    self.active_category = BarCategory::System;
-                    self.set_last_action("Settings", "inline view opened");
+                    // Opening a window reads and updates this entity after the action finishes.
+                    let desktop = cx.entity();
+                    App::defer(cx, move |cx| open_or_focus_settings(&desktop, cx));
+                    self.set_last_action("Settings", "opened");
                 }
-                focus_or_open_launcher(&cx.entity(), cx);
-            }
-            PluginAction::OpenSettings => {
-                self.active_category = BarCategory::System;
-                self.set_last_action("Settings", "inline view opened");
-                focus_or_open_launcher(&cx.entity(), cx);
-            }
-            PluginAction::CloseSettings => {
-                self.active_category = BarCategory::All;
-                self.set_last_action("Settings", "inline view closed");
             }
             PluginAction::FactoryReset => {
                 crate::config::Config::factory_reset();
@@ -1616,35 +1577,39 @@ impl DesktopModel {
                 );
             }
             PluginAction::Desktop { action } => {
-                let resolved = action
-                    .resolve()
-                    .map(|command| command.display())
-                    .unwrap_or_else(|| "no command available".to_string());
-                if session::dispatch(&session::SessionRequest::DesktopAction {
+                // The compositor replies `ok` only for actions it really
+                // handles. Only retry locally if it did not handle the request.
+                let detail = match session::dispatch(&session::SessionRequest::DesktopAction {
                     action: action.clone(),
-                })
-                .is_ok()
-                {
-                    self.set_last_action(action.title(), format!("session {resolved}"));
-                } else {
-                    match de::run(&action) {
-                        de::RunResult::Spawned(command) => self.set_last_action(
-                            action.title(),
-                            format!("local {}", command.display()),
-                        ),
-                        de::RunResult::MissingCommand => {
-                            self.set_last_action(action.title(), "no command available")
+                }) {
+                    Ok(()) => "handled by compositor".to_string(),
+                    Err(session::DispatchError::Unconfirmed(reason)) => {
+                        format!("action not confirmed: {reason}")
+                    }
+                    Err(session::DispatchError::NotHandled(_)) => {
+                        let under_compositor =
+                            std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some();
+                        match de::run(&action, under_compositor) {
+                            de::RunResult::Spawned(command) => {
+                                format!("local {}", command.display())
+                            }
+                            de::RunResult::MissingCommand => "no command available".to_string(),
+                            de::RunResult::SpawnFailed(command, error) => {
+                                format!("{} failed: {error}", command.display())
+                            }
+                            de::RunResult::Unsupported(reason) => reason.to_string(),
                         }
                     }
-                }
+                };
+                self.set_last_action(action.title(), detail);
             }
             PluginAction::Launch { program } => {
                 self.set_last_action(program.clone(), "app launch");
                 let _ = Command::new(program).spawn();
             }
             PluginAction::Shell { command } => {
-                if self.terminal_open {
-                    self.terminal_write(&command);
+                if self.view_mode == ViewMode::Terminal {
+                    self.terminal_write(&command, cx);
                 } else {
                     self.set_last_action("Shell", command.clone());
                     let _ = Command::new("sh").arg("-c").arg(command).spawn();
@@ -1658,10 +1623,15 @@ impl DesktopModel {
                 self.changed(cx);
             }
             PluginAction::ToggleTerminal => {
-                self.toggle_terminal(cx);
+                if self.view_mode == ViewMode::Terminal {
+                    self.close_terminal(cx);
+                } else {
+                    self.last_action = "Terminal: opened in bar".to_string();
+                    self.set_view_mode(ViewMode::Terminal, cx);
+                }
             }
             PluginAction::TerminalWrite { line } => {
-                self.terminal_write(&line);
+                self.terminal_write(&line, cx);
                 self.changed(cx);
             }
             PluginAction::ClearQuery => {
@@ -1704,6 +1674,7 @@ impl DesktopModel {
                     title,
                     app_id: _,
                 } => {
+                    // Create a new layout pane for this surface
                     let window_id = self.layout.split_next(title.clone());
                     self.compositor_surfaces.insert(id, window_id);
                     self.last_action = format!("Compositor: {title} connected");
@@ -1715,9 +1686,7 @@ impl DesktopModel {
                 }
                 compositor::CompositorEvent::Closed { id } => {
                     if let Some(window_id) = self.compositor_surfaces.remove(&id) {
-                        if !self.layout.remove_window_by_id(window_id) {
-                            self.layout.set_window_floating(window_id, true);
-                        }
+                        self.layout.remove_window_by_id(window_id);
                         self.last_action = format!("Compositor: surface {id} closed");
                     }
                 }
@@ -1730,46 +1699,27 @@ impl DesktopModel {
         self.changed(cx);
     }
 
-    fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
-        self.terminal_open = !self.terminal_open;
-        if self.terminal_open {
-            self.active_category = BarCategory::Terminal;
-            if self.terminal.is_none() {
-                self.terminal = terminal::TerminalConsole::spawn();
-            }
-            if self.terminal.is_some() {
-                self.last_action = "Terminal: opened in bar".to_string();
-            } else {
-                self.last_action = "Terminal: spawn failed".to_string();
-                self.terminal_open = false;
-                self.active_category = BarCategory::All;
-            }
-        } else {
-            self.terminal = None;
-            if self.active_category == BarCategory::Terminal {
-                self.active_category = BarCategory::All;
-            }
-            self.last_action = "Terminal: closed".to_string();
-        }
-        self.changed(cx);
+    fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        self.terminal = None;
+        self.last_action = "Terminal: closed".to_string();
+        self.set_view_mode(ViewMode::Main, cx);
     }
 
-    fn terminal_write(&mut self, line: &str) {
+    fn terminal_write(&mut self, line: &str, cx: &mut Context<Self>) {
         if let Some(ref term) = self.terminal {
-            let trimmed = line.trim().to_string();
+            let trimmed = line.trim();
             if trimmed == "exit" || trimmed == "quit" {
-                self.terminal = None;
-                self.terminal_open = false;
-                if self.active_category == BarCategory::Terminal {
-                    self.active_category = BarCategory::All;
-                }
-                self.last_action = "Terminal: closed".to_string();
+                self.close_terminal(cx);
             } else {
-                term.write(&trimmed);
+                term.write(trimmed);
                 self.last_action = format!("$ {trimmed}");
             }
         }
     }
+}
+
+struct DesktopWindow {
+    desktop: Entity<DesktopModel>,
 }
 
 struct InstallerWindow {
@@ -1802,8 +1752,6 @@ fn copy_install_image(source: &PathBuf, target: &PathBuf) -> std::io::Result<u64
     std::fs::File::open(source).and_then(|mut input| {
         std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
             .open(target)
             .and_then(|mut output| std::io::copy(&mut input, &mut output))
     })
@@ -1947,6 +1895,274 @@ fn installer_field(label: &'static str, value: String) -> Div {
         .child(div().text_size(px(14.)).text_color(rgb(TEXT)).child(value))
 }
 
+impl DesktopWindow {
+    fn new(desktop: Entity<DesktopModel>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&desktop, |_, _, _: &DesktopEvent, cx| {
+            cx.notify();
+        })
+        .detach();
+        Self { desktop }
+    }
+
+    fn render_layout(desktop: &Entity<DesktopModel>, view: &LayoutView) -> Div {
+        match view {
+            LayoutView::Window(window) => Self::render_window(desktop, window, None),
+            LayoutView::Container(container) => {
+                let mut node = div()
+                    .size_full()
+                    .flex()
+                    .gap(px(12.))
+                    .when(matches!(container.axis, Axis::Column), |div| div.flex_col());
+                for child in &container.children {
+                    node = node.child(Self::render_child(desktop, child));
+                }
+                node
+            }
+        }
+    }
+
+    fn render_child(desktop: &Entity<DesktopModel>, child: &LayoutChildView) -> Div {
+        let mut slot = div().min_w(px(0.)).min_h(px(0.)).child(match &child.node {
+            LayoutView::Window(window) => Self::render_window(desktop, window, Some(child.grow)),
+            _ => Self::render_layout(desktop, &child.node),
+        });
+        slot.style().flex_grow = Some(child.grow.max(0.1));
+        slot.style().flex_shrink = Some(1.);
+        slot
+    }
+
+    fn render_window(
+        desktop: &Entity<DesktopModel>,
+        window: &LayoutWindowView,
+        _grow: Option<f32>,
+    ) -> Div {
+        let border = if window.focused { ACCENT } else { BORDER };
+        let lines = Self::pane_lines(window);
+        let window_id = window.id;
+        let desktop = desktop.clone();
+        let panel = div()
+            .id(SharedString::from(format!("pane-{window_id}")))
+            .size_full()
+            .rounded(px(10.))
+            .bg(rgb(SURFACE_2))
+            .border_1()
+            .border_color(rgb(border))
+            .p(px(16.))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                desktop.update(cx, |desktop, cx| {
+                    desktop.layout.focus_window(window_id);
+                    desktop.changed(cx);
+                });
+            })
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT_DIM))
+                    .when(window.detail != "Ready", |label| {
+                        label.child(window.detail.clone())
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .bg(rgb(SURFACE_3))
+                    .rounded(px(8.))
+                    .p(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(!lines.is_empty(), |panel| {
+                        panel.children(lines.into_iter().map(Self::window_line))
+                    }),
+            );
+
+        div().size_full().child(panel)
+    }
+
+    fn window_line(text: String) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT_FAINT))
+                    .child("~"),
+            )
+            .child(div().text_size(px(12.)).text_color(rgb(TEXT)).child(text))
+    }
+
+    fn pane_lines(window: &LayoutWindowView) -> Vec<String> {
+        if window.detail.trim().is_empty() || window.detail == "Ready" {
+            Vec::new()
+        } else {
+            vec![window.detail.clone()]
+        }
+    }
+
+    fn render_positioned_window(desktop: &Entity<DesktopModel>, window: &LayoutWindowView) -> Div {
+        div()
+            .absolute()
+            .top(px(window.y))
+            .left(px(window.x))
+            .w(px(window.width))
+            .h(px(window.height))
+            .overflow_hidden()
+            .when(window.floating, |pane| {
+                pane.rounded(px(12.)).bg(rgb(SURFACE_2)).p(px(4.))
+            })
+            .child(Self::render_window(desktop, window, None))
+    }
+
+    fn render_workspace(
+        desktop: &Entity<DesktopModel>,
+        layout: &LayoutState,
+        mode: &WindowMode,
+    ) -> Div {
+        let mut root = div().relative().size_full();
+        if matches!(mode, WindowMode::Monocle) {
+            if let Some(window) = layout.focused_window() {
+                return root.child(Self::render_window(desktop, &window, None));
+            }
+        }
+        let positioned = if matches!(mode, WindowMode::NiriStrip) {
+            root = root.overflow_hidden();
+            layout.compute_geometries(mode)
+        } else {
+            let view = layout.view();
+            if let Some(tiled) = view.tiled() {
+                root = root.child(Self::render_layout(desktop, &tiled));
+            }
+            view.floating_windows()
+        };
+        root.children(
+            positioned
+                .iter()
+                .map(|window| Self::render_positioned_window(desktop, window)),
+        )
+    }
+
+    fn render_status_bar(desktop: &DesktopModel) -> Div {
+        let metrics = TopBarMetrics::detect(desktop);
+        let focused = desktop.layout.focused_title().to_string();
+        let detail = desktop.layout.summary();
+        let header = shell_top_bar_title_component(&focused, &detail);
+        let skinny = desktop.role.skinny();
+        let mut pills = Vec::new();
+        if !skinny {
+            pills.push(("mode".to_string(), desktop.mode.label().to_string()));
+            pills.push(("layout".to_string(), desktop.layout.summary()));
+        }
+        pills.push(("time".to_string(), metrics.clock));
+        pills.push(("date".to_string(), metrics.date));
+        if desktop.role.extras() {
+            pills.push(("temp".to_string(), metrics.temp));
+        }
+        pills.push(("power".to_string(), metrics.battery));
+        if !skinny {
+            pills.push(("wifi".to_string(), metrics.wifi));
+        }
+        pills.push(("cpu".to_string(), metrics.load));
+        pills.push(("mem".to_string(), metrics.memory));
+        if !skinny {
+            pills.push(("wl".to_string(), metrics.backend));
+        }
+        let bar_width = if skinny { px(720.) } else { px(1120.) };
+
+        div()
+            .absolute()
+            .top(px(16.))
+            .left(px(0.))
+            .right(px(0.))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w(bar_width)
+                    .rounded(px(12.))
+                    .bg(rgb(SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .px(px(18.))
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(14.))
+                                    .text_color(rgb(TEXT))
+                                    .child(header.0),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child(header.1),
+                            ),
+                    )
+                    .child(
+                        div().flex().gap(px(8.)).children(
+                            pills
+                                .into_iter()
+                                .map(|(label, value)| Self::status_pill(label, value)),
+                        ),
+                    ),
+            )
+    }
+
+    fn status_pill(label: String, value: String) -> Div {
+        let metric = shell_top_bar_metric_component(&label, &value);
+        div()
+            .h(px(32.))
+            .px(px(12.))
+            .rounded(px(16.))
+            .bg(rgb(SURFACE_3))
+            .border_1()
+            .border_color(rgb(BORDER_SOFT))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(TEXT_FAINT))
+                    .child(metric.0),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT))
+                    .child(metric.1),
+            )
+    }
+
+    fn status_value_pill(value: String) -> Div {
+        div()
+            .h(px(32.))
+            .px(px(12.))
+            .rounded(px(16.))
+            .bg(rgb(SURFACE_3))
+            .border_1()
+            .border_color(rgb(BORDER_SOFT))
+            .flex()
+            .items_center()
+            .text_size(px(11.))
+            .text_color(rgb(TEXT))
+            .child(value)
+    }
+}
+
 fn shell_text_component(component: &str, props: &[(&str, &str)]) -> String {
     let mut ctx = TemplateContext::new();
     for (key, value) in props {
@@ -1957,7 +2173,6 @@ fn shell_text_component(component: &str, props: &[(&str, &str)]) -> String {
         .unwrap_or_default()
 }
 
-#[allow(dead_code)]
 fn shell_header_component(component: &str) -> (String, String) {
     render_component_file_to_html(SHELL_CREPUS, component, &TemplateContext::new())
         .map(|html| {
@@ -1980,7 +2195,6 @@ fn shell_header_component(component: &str) -> (String, String) {
         })
 }
 
-#[allow(dead_code)]
 fn shell_list_component(component: &str) -> Vec<String> {
     render_component_file_to_html(SHELL_CREPUS, component, &TemplateContext::new())
         .map(|html| html_list_items(&html))
@@ -2020,7 +2234,6 @@ fn shell_bar_component(query: &str, meta: &str) -> (String, String) {
         .unwrap_or_else(|_| (query.to_string(), meta.to_string()))
 }
 
-#[allow(dead_code)]
 fn shell_section_header_component(title: &str, detail: &str) -> (String, String) {
     let mut ctx = TemplateContext::new();
     ctx.set("title", TemplateValue::Str(title.to_string()));
@@ -2066,7 +2279,6 @@ fn shell_top_bar_metric_component(label: &str, value: &str) -> (String, String) 
         .unwrap_or_else(|_| (label.to_string(), value.to_string()))
 }
 
-#[allow(dead_code)]
 fn shell_status_row_component(mode: &str, layout: &str, focused: &str) -> Vec<String> {
     let mut ctx = TemplateContext::new();
     ctx.set("mode", TemplateValue::Str(mode.to_string()));
@@ -2228,6 +2440,7 @@ fn cpu_value() -> Option<String> {
     if total == 0 {
         return None;
     }
+    // ponytail: since-boot avg, not delta between samples
     Some(format!("{}%", ((total - idle) * 100) / total))
 }
 
@@ -2268,7 +2481,6 @@ fn polybar_backend(state: &de::DesktopState) -> String {
     format!("{backend} {display}")
 }
 
-#[allow(dead_code)]
 fn html_list_items(html: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cursor = 0;
@@ -2345,16 +2557,11 @@ impl LauncherWindow {
         })
         .detach();
 
-        let desktop_clone = desktop.clone();
-        cx.observe_window_activation(window, move |this, window, cx| {
+        cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.has_been_active = true;
             } else if this.has_been_active {
-                desktop_clone.update(cx, |desktop, cx| {
-                    desktop.launcher = None;
-                    desktop.changed(cx);
-                });
-                window.remove_window();
+                this.dismiss(window, cx);
             }
         })
         .detach();
@@ -2364,6 +2571,20 @@ impl LauncherWindow {
             has_been_active: false,
             focus_handle: Some(focus_handle),
         }
+    }
+
+    fn dismiss(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        self.desktop.update(cx, |desktop, cx| {
+            if desktop
+                .launcher
+                .is_some_and(|handle| handle.window_id() == id)
+            {
+                desktop.launcher = None;
+                desktop.changed(cx);
+            }
+        });
+        window.remove_window();
     }
 
     fn backspace(&mut self, cx: &mut Context<Self>) {
@@ -2427,16 +2648,23 @@ impl LauncherWindow {
                         query: query.trim().to_string(),
                     }
                 });
+                let navigate = matches!(
+                    cmd,
+                    plugin::BrowserCommand::Navigate(_) | plugin::BrowserCommand::Search { .. }
+                );
                 self.desktop.update(cx, |desktop, cx| {
                     desktop.history.record(&query);
-                    desktop.set_query(String::new(), cx);
                     let _ = desktop.browser.execute(cmd);
-                    let active_url = desktop.browser.active_url().to_string();
-                    desktop.browser_page = browser::load_internal_page(&active_url);
-                    desktop.changed(cx);
+                    desktop.set_query(String::new(), cx);
                 });
-                return;
+                if !navigate {
+                    return;
+                }
             }
+            // A quicklink selected in the launcher has already resolved the URL.
+            let url = self.desktop.read(cx).browser.active_url().to_string();
+            browser::open_browser_window(Some(url), cx);
+            return;
         }
         let selected_pill = {
             let d = self.desktop.read(cx);
@@ -2512,8 +2740,7 @@ impl LauncherWindow {
                 return;
             }
             if let Some(next_q) = desktop.history.navigate_down() {
-                desktop.query = next_q.clone();
-                desktop.runner.query = next_q;
+                desktop.query = next_q;
                 desktop.refresh_runner();
                 desktop.changed(cx);
                 return;
@@ -2544,8 +2771,7 @@ impl LauncherWindow {
             if desktop.selected_pill == 0 {
                 let current_q = desktop.query.clone();
                 if let Some(prev_q) = desktop.history.navigate_up(&current_q) {
-                    desktop.query = prev_q.clone();
-                    desktop.runner.query = prev_q;
+                    desktop.query = prev_q;
                     desktop.refresh_runner();
                     desktop.changed(cx);
                     return;
@@ -2691,7 +2917,7 @@ impl LauncherWindow {
             let url_display = if !desktop.query.is_empty() {
                 desktop.query.clone()
             } else {
-                desktop.browser_page.url.clone()
+                desktop.browser.active_url().to_string()
             };
             return div()
                 .w_full()
@@ -2837,12 +3063,13 @@ impl LauncherWindow {
 
     fn render_browser_inline(&self, desktop: &DesktopModel) -> Div {
         let q = desktop.query.trim();
-        let target_url = if q.starts_with("http://") || q.starts_with("https://") {
-            q.to_string()
-        } else if !q.is_empty() {
-            format!("https://duckduckgo.com/?q={}", q)
-        } else {
-            desktop.browser_page.url.clone()
+        let target_url = match plugin::parse_browser_command(q) {
+            Some(plugin::BrowserCommand::Navigate(url)) => url,
+            Some(plugin::BrowserCommand::Search { engine_name, query }) => {
+                plugin::browser_search_url(&engine_name, &query)
+            }
+            None if !q.is_empty() => plugin::browser_search_url("duckduckgo", q),
+            _ => desktop.browser.active_url().to_string(),
         };
 
         let actions = vec![
@@ -2852,6 +3079,7 @@ impl LauncherWindow {
                 icons::SfSymbol::Globe,
                 0x60a5fa,
                 vec!["↵"],
+                target_url,
             ),
             (
                 "Search DuckDuckGo",
@@ -2859,6 +3087,7 @@ impl LauncherWindow {
                 icons::SfSymbol::MagnifyingGlass,
                 0x34d399,
                 vec!["!ddg"],
+                plugin::browser_search_url("duckduckgo", q),
             ),
             (
                 "Search GitHub",
@@ -2869,6 +3098,7 @@ impl LauncherWindow {
                 icons::SfSymbol::DocTextMagnifyingGlass,
                 0xa78bfa,
                 vec!["!gh"],
+                plugin::browser_search_url("github", q),
             ),
             (
                 "Search Docs.rs",
@@ -2879,6 +3109,7 @@ impl LauncherWindow {
                 icons::SfSymbol::DocOnDoc,
                 0xf59e0b,
                 vec!["!rs"],
+                plugin::browser_search_url("docs.rs", q),
             ),
             (
                 "New Tab",
@@ -2886,6 +3117,7 @@ impl LauncherWindow {
                 icons::SfSymbol::Plus,
                 0x94a3b8,
                 vec!["⌘T"],
+                "about:blank".to_string(),
             ),
             (
                 "Reload Active Page",
@@ -2893,6 +3125,7 @@ impl LauncherWindow {
                 icons::SfSymbol::ArrowUturnBackward,
                 0x94a3b8,
                 vec!["⌘R"],
+                desktop.browser.active_url().to_string(),
             ),
         ];
 
@@ -2945,10 +3178,8 @@ impl LauncherWindow {
             .gap(px(2.))
             .child(engine_badge)
             .children(actions.into_iter().enumerate().map(
-                |(idx, (title, sub, icon, color, keys))| {
+                |(idx, (title, sub, icon, color, keys, target))| {
                     let selected = idx == desktop.selected_pill.min(5);
-                    let desktop_entity = self.desktop.clone();
-                    let target = target_url.clone();
                     components::list_row(
                         SharedString::from(format!("browser-action-{idx}")),
                         selected,
@@ -2961,11 +3192,7 @@ impl LauncherWindow {
                         "Browser",
                     )
                     .on_click(move |_, _, cx| {
-                        let target_clone = target.clone();
-                        desktop_entity.update(cx, |d, cx| {
-                            browser::open_browser_window(Some(target_clone), cx);
-                            d.changed(cx);
-                        });
+                        browser::open_browser_window(Some(target.clone()), cx);
                     })
                 },
             ))
@@ -3210,7 +3437,10 @@ impl LauncherWindow {
             .justify_between()
             .cursor_pointer()
             .on_click(move |_, _, cx| {
-                desktop.update(cx, |d, _| d.notifications.dismiss(index));
+                desktop.update(cx, |d, cx| {
+                    d.notifications.dismiss(index);
+                    d.changed(cx);
+                });
             })
             .child(
                 div()
@@ -3227,17 +3457,804 @@ impl LauncherWindow {
     }
 }
 
+struct SettingsWindow {
+    desktop: Entity<DesktopModel>,
+    section: SettingsSection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    Windows,
+    System,
+    Interface,
+    Session,
+}
+
+impl SettingsSection {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::System => "System",
+            Self::Interface => "Interface",
+            Self::Session => "Session",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Windows => "layout and pane flow",
+            Self::System => "desktop and os actions",
+            Self::Interface => "launcher and chrome",
+            Self::Session => "state and shortcuts",
+        }
+    }
+
+    fn from_env() -> Self {
+        let value = std::env::args()
+            .find_map(|arg| arg.strip_prefix("--settings-section=").map(str::to_string))
+            .or_else(|| std::env::var("ALPENGLOWED_SETTINGS_SECTION").ok());
+        match value.as_deref() {
+            Some("system") => Self::System,
+            Some("interface") => Self::Interface,
+            Some("session") => Self::Session,
+            _ => Self::Windows,
+        }
+    }
+}
+
+impl SettingsWindow {
+    fn new(desktop: Entity<DesktopModel>, cx: &mut Context<Self>) -> Self {
+        cx.subscribe(&desktop, |_, _, _: &DesktopEvent, cx| {
+            cx.notify();
+        })
+        .detach();
+
+        Self {
+            desktop,
+            section: SettingsSection::from_env(),
+        }
+    }
+
+    fn mode_button(&self, label: &'static str, mode: WindowMode, active: bool) -> impl IntoElement {
+        let desktop = self.desktop.clone();
+        self.chip_button(
+            SharedString::from(format!("mode-{label}")),
+            label,
+            active,
+            move |desktop, cx| {
+                desktop.update(cx, |desktop, cx| {
+                    desktop.apply(PluginAction::SetWindowMode { mode }, cx);
+                });
+            },
+            desktop,
+        )
+    }
+
+    fn action_button(
+        &self,
+        label: &'static str,
+        on_click: impl Fn(&Entity<DesktopModel>, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let desktop = self.desktop.clone();
+        self.chip_button(
+            SharedString::from(format!("settings-{label}")),
+            label,
+            false,
+            on_click,
+            desktop,
+        )
+    }
+
+    fn chip_button(
+        &self,
+        id: SharedString,
+        label: &'static str,
+        active: bool,
+        on_click: impl Fn(&Entity<DesktopModel>, &mut App) + 'static,
+        desktop: Entity<DesktopModel>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(4.))
+            .bg(rgb(if active { ACCENT } else { SURFACE_3 }))
+            .border_1()
+            .border_color(rgb(if active { ACCENT } else { BORDER }))
+            .text_size(px(12.))
+            .text_color(rgb(if active { SURFACE } else { TEXT }))
+            .cursor_pointer()
+            .child(label)
+            .on_click(move |_, _, cx| on_click(&desktop, cx))
+    }
+
+    fn desktop_action_button(
+        &self,
+        label: &'static str,
+        action: de::DesktopAction,
+    ) -> impl IntoElement {
+        self.action_button(label, move |desktop, cx| {
+            desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Desktop {
+                        action: action.clone(),
+                    },
+                    cx,
+                );
+            });
+        })
+    }
+
+    fn layout_action_button(
+        &self,
+        label: &'static str,
+        action: layout::LayoutAction,
+    ) -> impl IntoElement {
+        self.action_button(label, move |desktop, cx| {
+            desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: action.clone(),
+                    },
+                    cx,
+                );
+            });
+        })
+    }
+
+    fn section_card(
+        &self,
+        title: &'static str,
+        detail: impl Into<String>,
+        content: impl IntoElement,
+    ) -> Div {
+        let detail = detail.into();
+        let header = shell_section_header_component(title, &detail);
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .border_t_1()
+            .border_color(rgb(BORDER_SOFT))
+            .pt(px(14.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(TEXT))
+                            .child(header.0),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(TEXT_DIM))
+                            .child(header.1),
+                    ),
+            )
+            .child(content)
+    }
+
+    fn nav_button(&self, cx: &Context<Self>, section: SettingsSection) -> impl IntoElement {
+        let active = self.section == section;
+        div()
+            .id(SharedString::from(format!(
+                "settings-nav-{}",
+                section.label()
+            )))
+            .px(px(10.))
+            .py(px(9.))
+            .rounded(px(4.))
+            .bg(rgb(if active { ACCENT_DIM } else { SURFACE }))
+            .border_1()
+            .border_color(rgb(if active { ACCENT } else { BORDER_SOFT }))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(if active { TEXT } else { TEXT_DIM }))
+                            .child(section.label()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(if active { TEXT_DIM } else { TEXT_FAINT }))
+                            .child(section.detail()),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.section = section;
+                cx.notify();
+            }))
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let desktop = self.desktop.read(cx);
+        let tiling = desktop.mode == WindowMode::Tiling;
+        let floating = desktop.mode == WindowMode::Floating;
+        let monocle = desktop.mode == WindowMode::Monocle;
+        let stack = desktop.mode == WindowMode::Stack;
+        let center = desktop.mode == WindowMode::Center;
+        let grid = desktop.mode == WindowMode::Grid;
+        let niri = desktop.mode == WindowMode::NiriStrip;
+        let status_bar = if desktop.status_bar {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        let layout_summary = desktop.layout.summary();
+        let layout_axis = desktop.layout.axis();
+        let focused = desktop.layout.focused_title().to_string();
+        let focused_detail = desktop
+            .layout
+            .view()
+            .focused_detail()
+            .unwrap_or_else(|| "Ready".to_string());
+        let session_status = if desktop.session_control {
+            "Connected to compositor"
+        } else {
+            "Running local fallbacks"
+        };
+        let last_action = desktop.last_action.clone();
+        let settings_header = shell_header_component("SettingsHeader");
+        let status_row =
+            shell_status_row_component(desktop.mode.label(), &layout_summary, &focused);
+        let shortcuts = shell_list_component("SettingsShortcuts");
+        div().size_full().font(ui_font()).bg(rgb(SURFACE)).key_context("alpenglowed")
+            .on_action(cx.listener(|this, _: &FocusBar, _, cx| {
+                focus_or_open_launcher(&this.desktop, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettingsWindow, window, cx| {
+                let id = window.window_handle().window_id();
+                this.desktop.update(cx, move |desktop, cx| {
+                    if desktop.settings.is_some_and(|handle| handle.window_id() == id) {
+                        desktop.settings = None;
+                        desktop.changed(cx);
+                    }
+                });
+                window.remove_window();
+            }))
+            .on_action(cx.listener(|this, _: &ToggleStatusBarAction, _, cx| {
+                this.desktop.update(cx, |desktop, cx| {
+                    desktop.toggle_status_bar(cx);
+                });
+            }))
+            .child(
+            div().size_full().bg(rgb(SURFACE)).p(px(18.)).child(
+                div()
+                    .size_full()
+                    .rounded(px(6.))
+                    .bg(rgb(SURFACE_2))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_between()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .text_size(px(17.))
+                                            .text_color(rgb(TEXT))
+                                            .child(settings_header.0),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(TEXT_DIM))
+                                            .child(settings_header.1),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(8.))
+                                    .children(
+                                        status_row
+                                            .into_iter()
+                                            .map(DesktopWindow::status_value_pill),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(24.))
+                            .child(
+                                div()
+                                    .w(px(160.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(self.nav_button(cx, SettingsSection::Windows))
+                                    .child(self.nav_button(cx, SettingsSection::System))
+                                    .child(self.nav_button(cx, SettingsSection::Interface))
+                                    .child(self.nav_button(cx, SettingsSection::Session)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(18.))
+                                    .when(self.section == SettingsSection::Windows, |panel| {
+                                        panel.child(
+                                            self.section_card(
+                                                "Modes",
+                                                format!("root {layout_axis} • detail {focused_detail}"),
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.mode_button(
+                                                        "Tile windows",
+                                                        WindowMode::Tiling,
+                                                        tiling,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Float windows",
+                                                        WindowMode::Floating,
+                                                        floating,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Monocle",
+                                                        WindowMode::Monocle,
+                                                        monocle,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Stack",
+                                                        WindowMode::Stack,
+                                                        stack,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Center",
+                                                        WindowMode::Center,
+                                                        center,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Grid",
+                                                        WindowMode::Grid,
+                                                        grid,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Niri strip",
+                                                        WindowMode::NiriStrip,
+                                                        niri,
+                                                    ))
+                                                    .child(self.action_button(
+                                                        "Cycle mode",
+                                                        |desktop, cx| {
+                                                            desktop.update(cx, |desktop, cx| {
+                                                                desktop.apply(
+                                                                    PluginAction::CycleWindowMode,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Split row",
+                                                        layout::LayoutAction::SplitRow,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Split column",
+                                                        layout::LayoutAction::SplitColumn,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Flip layout axis",
+                                                        layout::LayoutAction::FlipAxis,
+                                                    ))
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Flow",
+                                                "focus and grouping",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.layout_action_button(
+                                                        "Focus next",
+                                                        layout::LayoutAction::FocusNext,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Focus previous",
+                                                        layout::LayoutAction::FocusPrevious,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Focus first",
+                                                        layout::LayoutAction::FocusFirst,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Focus last",
+                                                        layout::LayoutAction::FocusLast,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Toggle float",
+                                                        layout::LayoutAction::ToggleFloat,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Close focused",
+                                                        layout::LayoutAction::CloseFocused,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Center focused",
+                                                        layout::LayoutAction::CenterFocused,
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Move",
+                                                "position, swap, and reset",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.layout_action_button(
+                                                        "Reset layout",
+                                                        layout::LayoutAction::Reset,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Move left",
+                                                        layout::LayoutAction::MoveLeft,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Move right",
+                                                        layout::LayoutAction::MoveRight,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Move up",
+                                                        layout::LayoutAction::MoveUp,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Move down",
+                                                        layout::LayoutAction::MoveDown,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Nudge left",
+                                                        layout::LayoutAction::NudgeLeft,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Nudge right",
+                                                        layout::LayoutAction::NudgeRight,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Nudge up",
+                                                        layout::LayoutAction::NudgeUp,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Nudge down",
+                                                        layout::LayoutAction::NudgeDown,
+                                                    ))
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Resize",
+                                                "grow, contract, rebalance",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.layout_action_button(
+                                                        "Expand window",
+                                                        layout::LayoutAction::ExpandWindow,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Contract window",
+                                                        layout::LayoutAction::ContractWindow,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Grow focused",
+                                                        layout::LayoutAction::GrowFocused,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Shrink focused",
+                                                        layout::LayoutAction::ShrinkFocused,
+                                                    ))
+                                                    .child(self.layout_action_button(
+                                                        "Balance panes",
+                                                        layout::LayoutAction::BalancePanes,
+                                                    )),
+                                            ),
+                                        )
+                                    })
+                                    .when(self.section == SettingsSection::System, |panel| {
+                                        panel.child(
+                                            self.section_card(
+                                                "Access",
+                                                "launcher and workspace tools",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.desktop_action_button(
+                                                        "Apps",
+                                                        de::DesktopAction::Apps,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Terminal",
+                                                        de::DesktopAction::Terminal,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Files",
+                                                        de::DesktopAction::Files,
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Network",
+                                                "wireless controls",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.desktop_action_button(
+                                                        "Wi-Fi",
+                                                        de::DesktopAction::Wifi,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Wi-Fi on",
+                                                        de::DesktopAction::WifiOn,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Wi-Fi off",
+                                                        de::DesktopAction::WifiOff,
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Audio",
+                                                "device and volume controls",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.desktop_action_button(
+                                                        "Audio",
+                                                        de::DesktopAction::Audio,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Mute",
+                                                        de::DesktopAction::AudioMute,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Volume up",
+                                                        de::DesktopAction::AudioUp,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Volume down",
+                                                        de::DesktopAction::AudioDown,
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Display",
+                                                "monitors and overlays",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.desktop_action_button(
+                                                        "Display",
+                                                        de::DesktopAction::Display,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Notifications",
+                                                        de::DesktopAction::Notifications,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Processes",
+                                                        de::DesktopAction::Processes,
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Capture",
+                                                "clipboard and screenshots",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.desktop_action_button(
+                                                        "Screenshot",
+                                                        de::DesktopAction::Screenshot,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Clipboard",
+                                                        de::DesktopAction::Clipboard,
+                                                    )),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Session",
+                                                "lock and power controls",
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.desktop_action_button(
+                                                        "Lock",
+                                                        de::DesktopAction::Lock,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Logout",
+                                                        de::DesktopAction::Logout,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Suspend",
+                                                        de::DesktopAction::Suspend,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Hibernate",
+                                                        de::DesktopAction::Hibernate,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Reboot",
+                                                        de::DesktopAction::Reboot,
+                                                    ))
+                                                    .child(self.desktop_action_button(
+                                                        "Shutdown",
+                                                        de::DesktopAction::Shutdown,
+                                                    )),
+                                            ),
+                                        )
+                                    })
+                                    .when(self.section == SettingsSection::Interface, |panel| {
+                                        panel.child(
+                                            self.section_card(
+                                                "Interface",
+                                                format!("status bar {status_bar}"),
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(8.))
+                                                    .child(self.action_button(
+                                                        "Toggle status bar",
+                                                        |desktop, cx| {
+                                                            desktop.update(cx, |desktop, cx| {
+                                                                desktop.toggle_status_bar(cx)
+                                                            });
+                                                        },
+                                                    ))
+                                                    .child(self.action_button(
+                                                        "Focus launcher",
+                                                        |desktop, cx| {
+                                                            focus_or_open_launcher(desktop, cx);
+                                                        },
+                                                    ))
+                                                    .child(self.action_button(
+                                                        "Open settings",
+                                                        |desktop, cx| {
+                                                            open_or_focus_settings(desktop, cx);
+                                                        },
+                                                    ))
+                                                    .child(self.action_button(
+                                                        "Clear query",
+                                                        |desktop, cx| {
+                                                            desktop.update(cx, |desktop, cx| {
+                                                                desktop.set_query(String::new(), cx);
+                                                            });
+                                                        },
+                                                    )),
+                                            ),
+                                        )
+                                    })
+                                    .when(self.section == SettingsSection::Session, |panel| {
+                                        panel.child(
+                                            self.section_card(
+                                                "Session",
+                                                session_status,
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(TEXT_DIM))
+                                                            .child(format!("Focused pane: {focused}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(TEXT_DIM))
+                                                            .child(format!(
+                                                                "Mode: {}",
+                                                                desktop.mode.label()
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(TEXT_DIM))
+                                                            .child(format!(
+                                                                "Layout axis: {layout_axis}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(TEXT_DIM))
+                                                            .child(format!(
+                                                                "Last action: {last_action}"
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(TEXT_DIM))
+                                                            .child(
+                                                                "Desktop actions show session dispatch or local fallback command",
+                                                            ),
+                                                    ),
+                                            ),
+                                        )
+                                        .child(
+                                            self.section_card(
+                                                "Shortcuts",
+                                                "keyboard-first shell actions",
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(6.))
+                                                    .children(shortcuts.into_iter().map(|line| {
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(TEXT_FAINT))
+                                                            .child(line)
+                                                    })),
+                                            ),
+                                        )
+                                    }),
+                            ),
+                    ),
+            ),
+        )
+    }
+}
+
 impl Render for LauncherWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.desktop.update(cx, |desktop, _| {
-            desktop.notifications.poll();
-            #[cfg(feature = "compositor")]
-            desktop.poll_compositor();
-        });
+        // The fullscreen desktop owns the status bar and notifications on Alpenglow.
+        if cfg!(target_os = "macos") {
+            self.desktop.update(cx, |desktop, _| {
+                desktop.notifications.poll();
+                #[cfg(feature = "compositor")]
+                desktop.poll_compositor();
+            });
+        }
 
         let desktop_entity = self.desktop.clone();
         let desktop = self.desktop.read(cx);
-        let show_status = desktop.status_bar && !desktop.external_polybar;
+        let show_status =
+            cfg!(target_os = "macos") && desktop.status_bar && !desktop.external_polybar;
         let show_popover = desktop.show_actions || desktop.show_app_menu;
         let active_notifs: Vec<_> = desktop
             .notifications
@@ -3255,8 +4272,8 @@ impl Render for LauncherWindow {
         root.on_action(cx.listener(|_, _: &Quit, _, cx| {
             cx.quit();
         }))
-        .on_action(cx.listener(|this, _: &FocusBar, _, cx| {
-            focus_or_open_launcher(&this.desktop, cx);
+        .on_action(cx.listener(|this, _: &FocusBar, window, cx| {
+            this.dismiss(window, cx);
         }))
         .on_action(cx.listener(|this, _: &Confirm, _, cx| {
             this.confirm(cx);
@@ -3575,13 +4592,11 @@ impl Render for LauncherWindow {
                 } else if desktop.active_category != BarCategory::All {
                     desktop.set_category(BarCategory::All, cx);
                 } else {
-                    desktop.launcher = None;
-                    desktop.changed(cx);
                     should_close = true;
                 }
             });
             if should_close {
-                window.remove_window();
+                this.dismiss(window, cx);
             }
         }))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
@@ -3712,17 +4727,412 @@ impl Render for LauncherWindow {
                             panel.child(self.render_actions_overlay(self.desktop.read(cx)))
                         }),
                 )
-                .when(!active_notifs.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .pt(px(6.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .children(active_notifs),
-                    )
-                }),
+                .when(
+                    cfg!(target_os = "macos") && !active_notifs.is_empty(),
+                    |col| {
+                        col.child(
+                            div()
+                                .pt(px(6.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(active_notifs),
+                        )
+                    },
+                ),
         )
+    }
+}
+
+impl DesktopWindow {
+    fn render_toast(
+        notif: &notifications::Notification,
+        desktop: Entity<DesktopModel>,
+        index: usize,
+    ) -> impl IntoElement {
+        let border = match notif.urgency.as_str() {
+            "critical" => 0xff4444,
+            "low" => 0x444466,
+            _ => 0x4488ff,
+        };
+        div()
+            .id(SharedString::from(format!("toast-{index}")))
+            .w(px(320.))
+            .rounded(px(10.))
+            .bg(rgb(SURFACE_2))
+            .border_1()
+            .border_color(rgb(border))
+            .p(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                desktop.update(cx, |d, cx| {
+                    d.notifications.dismiss(index);
+                    d.changed(cx);
+                });
+            })
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(TEXT))
+                    .child(notif.title.clone()),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT_DIM))
+                    .child(notif.body.clone()),
+            )
+    }
+}
+
+impl Render for DesktopWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const PAD: f32 = 24.;
+        let viewport = window.viewport_size();
+        let (status, top_inset) = self.desktop.update(cx, |desktop, _| {
+            let status = desktop.status_bar && !desktop.external_polybar;
+            let top_inset = if status {
+                72.
+            } else if desktop.external_polybar {
+                54.
+            } else {
+                PAD
+            };
+            desktop.layout.set_workarea(
+                f32::from(viewport.width) - 2. * PAD,
+                f32::from(viewport.height) - top_inset - PAD,
+            );
+            desktop.notifications.poll();
+            #[cfg(feature = "compositor")]
+            desktop.poll_compositor();
+            (status, top_inset)
+        });
+        let desktop_entity = self.desktop.clone();
+        let desktop = self.desktop.read(cx);
+
+        let mut root =
+            div()
+                .size_full()
+                .bg(rgb(SURFACE))
+                .font(ui_font())
+                .key_context("alpenglowed")
+                .on_action(cx.listener(|this, _: &FocusBar, _, cx| {
+                    focus_or_open_launcher(&this.desktop, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ToggleSettingsWindow, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(PluginAction::ToggleSettings, cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ToggleStatusBarAction, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.toggle_status_bar(cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &SplitRow, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::SplitRow,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &SplitColumn, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::SplitColumn,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &FlipAxis, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::FlipAxis,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ResetLayout, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::Reset,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::NudgeLeft,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &NudgeRight, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::NudgeRight,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &NudgeUp, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::NudgeUp,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &NudgeDown, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::NudgeDown,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ExpandWindow, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::ExpandWindow,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ContractWindow, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::ContractWindow,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &GrowPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::GrowFocused,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ShrinkPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::ShrinkFocused,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &FocusNextPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::FocusNext,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &FocusPreviousPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::FocusPrevious,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &FocusFirstPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::FocusFirst,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &FocusLastPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::FocusLast,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &CycleWindowModeAction, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(PluginAction::CycleWindowMode, cx);
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &BalancePanesAction, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::BalancePanes,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &CenterFocusedAction, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::CenterFocused,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &MoveWindowLeft, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::MoveLeft,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &MoveWindowRight, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::MoveRight,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &MoveWindowUp, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::MoveUp,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &MoveWindowDown, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::MoveDown,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ClosePane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::CloseFocused,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ToggleFloatPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(
+                            PluginAction::Layout {
+                                action: layout::LayoutAction::ToggleFloat,
+                            },
+                            cx,
+                        );
+                    });
+                }))
+                .on_action(cx.listener(|this, _: &ToggleTerminalPane, _, cx| {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.apply(PluginAction::ToggleTerminal, cx);
+                    });
+                    if this.desktop.read(cx).view_mode == ViewMode::Terminal {
+                        focus_or_open_launcher(&this.desktop, cx);
+                    }
+                }))
+                .child(div().size_full().p(px(PAD)).pt(px(top_inset)).child(
+                    Self::render_workspace(&self.desktop, &desktop.layout, &desktop.mode),
+                ));
+
+        if status {
+            root = root.child(Self::render_status_bar(desktop));
+        }
+
+        if !desktop.notifications.active.is_empty() {
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(24.))
+                    .right(px(24.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .children(
+                        desktop
+                            .notifications
+                            .active
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| {
+                                Self::render_toast(&n.notification, desktop_entity.clone(), i)
+                            }),
+                    ),
+            );
+        }
+
+        if desktop.view_mode == ViewMode::Terminal && desktop.launcher.is_none() {
+            root = root.child(
+                div()
+                    .id("desktop-terminal")
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(240.))
+                    .overflow_hidden()
+                    .bg(rgb(SURFACE_2))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| focus_or_open_launcher(&desktop_entity, cx))
+                    .child(terminal::render_warp_terminal(desktop.terminal.as_ref(), 2)),
+            );
+        }
+
+        root
     }
 }
 
@@ -3741,6 +5151,19 @@ fn launcher_window_options(cx: &App) -> WindowOptions {
     }
 }
 
+fn settings_window_options(cx: &App) -> WindowOptions {
+    WindowOptions {
+        app_id: Some("alpenglowed-settings".into()),
+        titlebar: None,
+        window_bounds: Some(WindowBounds::centered(size(px(900.), px(640.)), cx)),
+        kind: WindowKind::PopUp,
+        is_resizable: false,
+        window_background: WindowBackgroundAppearance::Opaque,
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    }
+}
+
 fn installer_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         app_id: Some("alpenglowed-installer".into()),
@@ -3752,6 +5175,29 @@ fn installer_window_options(cx: &App) -> WindowOptions {
         window_decorations: Some(WindowDecorations::Client),
         ..Default::default()
     }
+}
+
+fn desktop_window_options(cx: &App) -> WindowOptions {
+    let display_bounds = cx
+        .primary_display()
+        .map(|display| display.bounds())
+        .unwrap_or_else(|| bounds(px(1440.), px(900.), cx));
+    WindowOptions {
+        app_id: Some("alpenglowed-desktop".into()),
+        titlebar: None,
+        window_bounds: Some(WindowBounds::Fullscreen(display_bounds)),
+        kind: WindowKind::Normal,
+        is_movable: false,
+        is_resizable: false,
+        is_minimizable: false,
+        window_background: WindowBackgroundAppearance::Opaque,
+        window_decorations: Some(WindowDecorations::Client),
+        ..Default::default()
+    }
+}
+
+fn bounds(width: Pixels, height: Pixels, cx: &App) -> gpui::Bounds<Pixels> {
+    WindowBounds::centered(size(width, height), cx).get_bounds()
 }
 
 fn open_launcher_window(desktop: &Entity<DesktopModel>, cx: &mut App) -> AnyWindowHandle {
@@ -3766,6 +5212,30 @@ fn open_launcher_window(desktop: &Entity<DesktopModel>, cx: &mut App) -> AnyWind
     let any_handle: AnyWindowHandle = handle.into();
     desktop.update(cx, |desktop, cx| {
         desktop.launcher = Some(any_handle);
+        desktop.changed(cx);
+    });
+    any_handle
+}
+
+fn open_desktop_window(desktop: &Entity<DesktopModel>, cx: &mut App) {
+    let desktop_entity = desktop.clone();
+    let _ = cx.open_window(desktop_window_options(cx), move |_window, cx| {
+        cx.new(|cx| DesktopWindow::new(desktop_entity, cx))
+    });
+}
+
+fn open_settings_window(desktop: &Entity<DesktopModel>, cx: &mut App) -> AnyWindowHandle {
+    let desktop_entity = desktop.clone();
+    let handle = cx
+        .open_window(settings_window_options(cx), move |window, cx| {
+            let view = cx.new(|cx| SettingsWindow::new(desktop_entity, cx));
+            window.activate_window();
+            view
+        })
+        .unwrap();
+    let any_handle: AnyWindowHandle = handle.into();
+    desktop.update(cx, |desktop, cx| {
+        desktop.settings = Some(any_handle);
         desktop.changed(cx);
     });
     any_handle
@@ -3812,6 +5282,28 @@ fn focus_or_open_launcher(desktop: &Entity<DesktopModel>, cx: &mut App) {
         desktop.changed(cx);
     });
     open_launcher_window(desktop, cx);
+}
+
+fn open_or_focus_settings(desktop: &Entity<DesktopModel>, cx: &mut App) {
+    let Some(handle) = desktop.read(cx).settings else {
+        open_settings_window(desktop, cx);
+        return;
+    };
+
+    if handle
+        .update(cx, |_, window, _| {
+            window.activate_window();
+        })
+        .is_ok()
+    {
+        return;
+    }
+
+    desktop.update(cx, |desktop, cx| {
+        desktop.settings = None;
+        desktop.changed(cx);
+    });
+    open_settings_window(desktop, cx);
 }
 
 fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
@@ -3897,6 +5389,13 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
     }
 }
 
+fn session_role_or_exit() -> role::SessionRole {
+    role::SessionRole::resolve().unwrap_or_else(|error| {
+        eprintln!("{}", error.message());
+        std::process::exit(2);
+    })
+}
+
 fn main() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(code) = handle_cli_subcommand(&raw_args) {
@@ -3906,11 +5405,9 @@ fn main() {
         return;
     }
 
-    let options = UiOptions::from_env();
-
     if std::env::args().any(|arg| arg == "--help") {
         eprintln!("alpenglowed — Alpenglow desktop launcher & window shell");
-        eprintln!("Subcommands: open <url> | search <q> | browser | launch <app> | run <cmd> | niri <action> | mode <mode>");
+        eprintln!("Subcommands: open <url> | search <q> | browser | terminal | launch <app> | run <cmd> | niri <action> | mode <mode>");
         eprintln!("Flags:");
         eprintln!("  ALPENGLOWED_ROLE  potato|desktop (potatoes is a deprecated alias for potato)");
         eprintln!("  --session-contract  Print the Alpenglow session contract as JSON");
@@ -3923,7 +5420,11 @@ fn main() {
         eprintln!("  --probe-actions   List available desktop actions");
         eprintln!("  --notify=msg      Send notification to daemon");
         eprintln!("  --smoke-wayland   Test Wayland connection");
-        eprintln!("  --open-settings   Start launcher in System view");
+        eprintln!("  --open-settings   Open settings window at startup");
+        eprintln!("  --settings-section=windows|system|interface|session");
+        eprintln!("  --browser         Open a standalone browser");
+        eprintln!("  --terminal        Start the launcher in terminal view");
+        eprintln!("  --standalone-terminal  Open a standalone terminal");
         eprintln!("  --floating        Start in floating mode");
         eprintln!("  --demo-layout     Use demo layout with 4 panes");
         return;
@@ -3937,10 +5438,7 @@ fn main() {
             .ok()
             .and_then(|m| WindowMode::from_label(&m))
             .unwrap_or(WindowMode::Tiling);
-        if let Err(error) = role::SessionRole::resolve() {
-            eprintln!("{}", error.message());
-            std::process::exit(2);
-        }
+        session_role_or_exit();
         println!("{}", de::DesktopState::detect(mode.label()).polybar());
         return;
     }
@@ -3994,6 +5492,8 @@ fn main() {
         }
         return;
     }
+
+    let options = UiOptions::from_env();
 
     let compositor_requested = std::env::args().any(|arg| arg == "--compositor");
     let start_compositor = compositor_requested
@@ -4075,43 +5575,59 @@ fn main() {
                 KeyBinding::new("cmd-8", SelectResult8, None),
             ]);
 
-            let desktop_options = options.clone();
+            let standalone_terminal = raw_args.iter().any(|arg| arg == "--standalone-terminal");
+            let mut desktop_options = options.clone();
+            if standalone_terminal {
+                desktop_options.initial_view_mode = ViewMode::Main;
+            }
             #[cfg(feature = "compositor")]
             let desktop =
                 cx.new(|_| DesktopModel::new(desktop_options, _compositor_rx, _compositor_tx));
             #[cfg(not(feature = "compositor"))]
             let desktop = cx.new(|_| DesktopModel::new(desktop_options));
 
-            status_item::setup_status_item();
-
-            let desktop_menu = desktop.clone();
-            let async_cx = cx.to_async();
-            cx.foreground_executor()
-                .spawn(async move {
-                    loop {
-                        async_cx
-                            .background_executor()
-                            .timer(std::time::Duration::from_millis(60))
-                            .await;
-                        if status_item::poll_menu_clicked() {
-                            let desktop = desktop_menu.clone();
-                            let _ = async_cx.update(|cx| {
-                                focus_or_open_launcher(&desktop, cx);
-                            });
+            if cfg!(target_os = "macos") {
+                status_item::setup_status_item();
+                let desktop_menu = desktop.clone();
+                let async_cx = cx.to_async();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        loop {
+                            async_cx
+                                .background_executor()
+                                .timer(std::time::Duration::from_millis(60))
+                                .await;
+                            if status_item::poll_menu_clicked() {
+                                let _ = async_cx.update(|cx| {
+                                    focus_or_open_launcher(&desktop_menu, cx);
+                                });
+                            }
                         }
-                    }
-                })
-                .detach();
+                    })
+                    .detach();
+            }
 
             let installer = installer_paths();
+            if installer.is_none() {
+                if standalone_terminal {
+                    terminal::open_standalone_terminal_window(cx);
+                    return;
+                }
+                if options.initial_view_mode == ViewMode::Browser {
+                    browser::open_browser_window(None, cx);
+                    return;
+                }
+            }
+
+            // A standalone app must not replace the running shell's notification socket.
+            desktop.update(cx, |desktop, _| desktop.notifications.start());
+            if !cfg!(target_os = "macos") {
+                open_desktop_window(&desktop, cx);
+            }
             if let Some((source, target)) = installer {
                 open_installer_window(source, target, cx);
-            } else if std::env::args().any(|arg| arg == "--standalone-terminal") {
-                terminal::open_standalone_terminal_window(cx);
-            } else if options.initial_view_mode == ViewMode::Browser
-                || std::env::args().any(|arg| arg == "browser" || arg == "--browser")
-            {
-                browser::open_browser_window(None, cx);
+            } else if options.open_settings {
+                open_or_focus_settings(&desktop, cx);
             } else {
                 focus_or_open_launcher(&desktop, cx);
             }
@@ -4122,13 +5638,7 @@ impl UiOptions {
     fn from_env() -> Self {
         let cfg = config::Config::load();
 
-        let role = match role::SessionRole::resolve() {
-            Ok(role) => role,
-            Err(error) => {
-                eprintln!("{}", error.message());
-                std::process::exit(2);
-            }
-        };
+        let role = session_role_or_exit();
         let status_bar = std::env::args().any(|arg| arg == "--status-bar")
             || matches!(
                 std::env::var("ALPENGLOWED_STATUS_BAR").as_deref(),
@@ -4143,20 +5653,21 @@ impl UiOptions {
             || cfg.external_polybar.unwrap_or(false);
         let open_settings = std::env::args().any(|arg| arg == "--open-settings")
             || cfg.open_settings.unwrap_or(false);
-        let initial_view_mode = if std::env::args().any(|arg| arg == "browser") {
-            ViewMode::Browser
-        } else if std::env::args().any(|arg| arg == "terminal" || arg == "--terminal") {
-            ViewMode::Terminal
-        } else {
-            match std::env::var("ALPENGLOWED_VIEW").as_deref() {
-                Ok("windows" | "niri") => ViewMode::WindowControls,
-                Ok("browser") => ViewMode::Browser,
-                Ok("terminal") => ViewMode::Terminal,
-                Ok("clipboard") => ViewMode::ClipboardHistory,
-                Ok("files") => ViewMode::FileSearch,
-                _ => ViewMode::Main,
-            }
-        };
+        let initial_view_mode =
+            if std::env::args().any(|arg| arg == "browser" || arg == "--browser") {
+                ViewMode::Browser
+            } else if std::env::args().any(|arg| arg == "terminal" || arg == "--terminal") {
+                ViewMode::Terminal
+            } else {
+                match std::env::var("ALPENGLOWED_VIEW").as_deref() {
+                    Ok("windows" | "niri") => ViewMode::WindowControls,
+                    Ok("browser") => ViewMode::Browser,
+                    Ok("terminal") => ViewMode::Terminal,
+                    Ok("clipboard") => ViewMode::ClipboardHistory,
+                    Ok("files") => ViewMode::FileSearch,
+                    _ => ViewMode::Main,
+                }
+            };
         let initial_query = std::env::args()
             .find_map(|arg| arg.strip_prefix("--query=").map(ToString::to_string))
             .or_else(|| std::env::var("ALPENGLOWED_QUERY").ok())
@@ -4204,9 +5715,7 @@ fn polybar_module(name: &str) -> String {
             .map(|state| state.mode)
             .filter(|mode| !mode.trim().is_empty())
             .unwrap_or_else(|| "launcher".to_string()),
-        "role" => role::SessionRole::resolve()
-            .map(|role| role.label().to_string())
-            .unwrap_or_else(|_| "desktop".to_string()),
+        "role" => session_role_or_exit().label().to_string(),
         "backend" => polybar_backend(&de::DesktopState::detect("tiling")),
         "battery" => battery_value().unwrap_or_else(|| "battery unavailable".to_string()),
         "load" => load_value().unwrap_or_else(|| "load unavailable".to_string()),

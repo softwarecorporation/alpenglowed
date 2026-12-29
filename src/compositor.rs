@@ -228,6 +228,16 @@ impl XdgShellHandler for AlpenglowCompositor {
         self.keyboard_focus_first();
     }
 
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        if let Some(index) = self.surfaces.iter().position(|(_, top)| *top == surface) {
+            let (id, _) = self.surfaces.remove(index);
+            let _ = self.event_tx.send(CompositorEvent::Closed { id });
+            if index == 0 {
+                self.keyboard_focus_first();
+            }
+        }
+    }
+
     fn new_popup(&mut self, _surface: PopupSurface, _positioner: PositionerState) {}
 
     fn grab(

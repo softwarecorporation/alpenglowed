@@ -57,7 +57,8 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
     let _global = output.create_global::<Alpenglowed>(&state.display_handle);
     output.change_current_state(
         Some(mode),
-        Some(Transform::Normal),
+        // The nested EGL framebuffer has its origin at the bottom left.
+        Some(Transform::Flipped180),
         Some(Scale::Integer(scale_i)),
         Some((0, 0).into()),
     );
@@ -95,11 +96,13 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
                     };
                     output.change_current_state(
                         Some(mode),
-                        Some(Transform::Normal),
+                        None,
                         Some(Scale::Integer(scale_i)),
                         None,
                     );
                     output.set_preferred(mode);
+                    smithay::desktop::layer_map_for_output(&output).arrange();
+                    state.relayout();
                     backend.window().request_redraw();
                 }
                 WinitEvent::Input(event) => {
@@ -142,6 +145,17 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
                             |_, _| Some(output.clone()),
                         )
                     });
+                    {
+                        let map = smithay::desktop::layer_map_for_output(&output);
+                        for layer in map.layers() {
+                            layer.send_frame(
+                                &output,
+                                state.start_time.elapsed(),
+                                Some(Duration::ZERO),
+                                |_, _| Some(output.clone()),
+                            );
+                        }
+                    }
                     state.space.refresh();
                     state.popups.cleanup();
                     let _ = state.display_handle.flush_clients();
