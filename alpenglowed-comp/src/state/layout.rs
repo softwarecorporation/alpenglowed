@@ -39,7 +39,7 @@ impl Room {
         // Round shared edges, not widths, so the last pane ends at the workarea boundary.
         let partition = |extent: i32, index: usize, parts: usize| {
             let edge = |i| (extent as f64 * i as f64 / parts as f64).round() as i32;
-            let start = edge(index);
+            let start = edge(index).min(extent - 1);
             (start, (edge(index + 1) - start).max(1))
         };
         (0..count)
@@ -59,7 +59,8 @@ impl Room {
                     } else {
                         partition(h, i - 1, count - 1)
                     };
-                    (x + main, y + top, w - main, height)
+                    let side = main.min(w - 1);
+                    (x + side, y + top, w - side, height)
                 }
                 Self::Columns => {
                     let (left, width) = partition(w, i, count);
@@ -85,17 +86,11 @@ enum RestorePoint {
 struct Floating {
     rect: Rect,
     snap: Option<(CompLayoutAction, u8)>,
-    // Moving or resizing breaks the snap anchor, not the original restore point.
-    restore: Option<RestorePoint>,
 }
 
 impl Floating {
     fn manual(rect: Rect) -> Self {
-        Self {
-            rect,
-            snap: None,
-            restore: None,
-        }
+        Self { rect, snap: None }
     }
 
     fn geometry(&self, area: Rect) -> Rect {
@@ -126,6 +121,8 @@ pub(super) struct CompLayout {
     master_axis_row: bool,
     master_ratio: f64,
     floating: HashMap<usize, Floating>,
+    // Moving, resizing or leaving floating mode breaks the snap anchor, not the restore point.
+    restore: HashMap<usize, RestorePoint>,
     niri_columns: Vec<CompNiriColumn>,
     viewport_x: i32,
     // Repeated layouts at the same focus and size must not undo an explicit pan.
@@ -141,6 +138,7 @@ impl CompLayout {
             master_axis_row: true,
             master_ratio: 0.5,
             floating: HashMap::new(),
+            restore: HashMap::new(),
             niri_columns: Vec::new(),
             viewport_x: 0,
             manual_pan: None,
@@ -159,6 +157,7 @@ impl CompLayout {
 
     pub(super) fn sync_windows(&mut self, live: &[usize]) {
         self.floating.retain(|id, _| live.contains(id));
+        self.restore.retain(|id, _| live.contains(id));
         for col in &mut self.niri_columns {
             col.window_indices.retain(|id| live.contains(id));
         }
@@ -271,19 +270,17 @@ impl CompLayout {
         let Some(rect) = snap_rect(action, step, area) else {
             return false;
         };
-        let restore = previous.and_then(|win| win.restore).unwrap_or_else(|| {
-            if self.is_floating(id) {
-                RestorePoint::Floating(current)
-            } else {
-                RestorePoint::Tiled
-            }
-        });
+        let restore = if self.is_floating(id) {
+            RestorePoint::Floating(current)
+        } else {
+            RestorePoint::Tiled
+        };
+        self.restore.entry(id).or_insert(restore);
         self.floating.insert(
             id,
             Floating {
                 rect,
                 snap: Some((action, step)),
-                restore: Some(restore),
             },
         );
         true
@@ -460,9 +457,8 @@ impl CompLayout {
             ToggleFullscreen => return WindowEffect::Fullscreen(!fullscreen),
             Restore if fullscreen => return WindowEffect::Fullscreen(false),
             Restore => {
-                if let Some(RestorePoint::Floating(rect)) =
-                    self.floating.remove(&id).and_then(|win| win.restore)
-                {
+                self.floating.remove(&id);
+                if let Some(RestorePoint::Floating(rect)) = self.restore.remove(&id) {
                     self.floating.insert(id, Floating::manual(rect));
                 }
             }
@@ -483,6 +479,7 @@ impl CompLayout {
                 self.niri_columns.clear();
                 self.viewport_x = 0;
                 self.floating.clear();
+                self.restore.clear();
             }
             GrowFocused | ExpandWindow | ShrinkFocused | ContractWindow if !fullscreen => {
                 let grow = matches!(action, GrowFocused | ExpandWindow);
@@ -523,19 +520,16 @@ impl CompLayout {
             | ExpelWindowFromColumn => {
                 self.column_action(action, focus, &self.tiled_ids(active));
             }
-            FocusNext | FocusPrevious | FocusFirst | FocusLast if !windows.is_empty() => {
-                let pos = windows
-                    .iter()
-                    .position(|(other, _)| *other == id)
-                    .unwrap_or(0);
-                let count = windows.len();
+            _ if action.cycles_windows() && !active.is_empty() => {
+                let pos = active.iter().position(|&other| other == id);
+                let count = active.len();
                 let target = match action {
                     FocusFirst => 0,
                     FocusLast => count - 1,
-                    FocusPrevious => (pos + count - 1) % count,
-                    _ => (pos + 1) % count,
+                    FocusPrevious => (pos.unwrap_or(0) + count - 1) % count,
+                    _ => pos.map_or(0, |i| (i + 1) % count),
                 };
-                *focus = windows[target].0;
+                *focus = active[target];
             }
             MoveLeft | MoveRight | MoveUp | MoveDown | NudgeLeft | NudgeRight | NudgeUp
             | NudgeDown
@@ -679,6 +673,28 @@ mod tests {
         desk.apply(Restore);
         assert!(!desk.layout.is_floating(42));
         assert_eq!(desk.rect(42), tiled);
+    }
+
+    #[test]
+    fn changing_modes_clears_snap_geometry_but_preserves_the_first_restore_point() {
+        for edit in [ToggleFloat, EnterRoomStack] {
+            for resnap in [false, true] {
+                let mut desk = Desktop::new(CompWindowMode::Tiling, &[10, 42]);
+                desk.apply(ToggleFloat);
+                desk.apply(ContractWindow);
+                desk.apply(NudgeRight);
+                let before = desk.rect(10);
+                desk.apply(SnapLeftHalf);
+                desk.apply(edit);
+                assert_ne!(desk.rect(10), before);
+                if resnap {
+                    desk.apply(SnapLeftHalf);
+                    assert_eq!(desk.rect(10), (20, 30, 600, 900));
+                }
+                desk.apply(Restore);
+                assert_eq!(desk.rect(10), before);
+            }
+        }
     }
 
     #[test]
@@ -870,6 +886,47 @@ mod tests {
         assert_eq!(desk.rect(10), snapped);
         desk.apply(Restore);
         assert_eq!(desk.rect(10), before);
+    }
+
+    #[test]
+    fn focus_cycles_only_mapped_windows_without_losing_unmapped_geometry() {
+        let mut desk = Desktop::new(CompWindowMode::Tiling, &[5, 10, 42, 99, 120]);
+        desk.focus = 42;
+        desk.apply(SnapLeftHalf);
+        desk.focus = 10;
+        for (action, expected) in [
+            (FocusNext, 99),
+            (FocusPrevious, 10),
+            (FocusPrevious, 99),
+            (FocusFirst, 10),
+            (FocusLast, 99),
+        ] {
+            desk.layout.apply(
+                action,
+                desk.area,
+                &mut desk.windows,
+                &[10, 99],
+                &mut desk.focus,
+                None,
+            );
+            assert_eq!(desk.focus, expected);
+        }
+        desk.apply(SnapRightHalf);
+        assert_eq!(desk.rect(99), (620, 30, 600, 900));
+        assert_eq!(desk.rect(42), (20, 30, 600, 900));
+    }
+
+    #[test]
+    fn crowded_rooms_keep_one_pixel_cells_inside_the_workarea() {
+        for room in [Room::Focus, Room::Stack, Room::Columns, Room::Grid] {
+            for (w, h) in [(1000, 10), (1, 3), (7, 1)] {
+                for (x, y, width, height) in room.rectangles((23, 47, w, h), 22) {
+                    assert!(width > 0 && height > 0);
+                    assert!(x >= 23 && x + width <= 23 + w);
+                    assert!(y >= 47 && y + height <= 47 + h);
+                }
+            }
+        }
     }
 
     #[test]

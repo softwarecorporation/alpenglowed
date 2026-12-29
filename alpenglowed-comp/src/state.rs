@@ -192,12 +192,13 @@ pub enum CompLayoutAction {
 }
 
 impl CompLayoutAction {
-    fn requests_window_focus(self) -> bool {
+    fn cycles_windows(self) -> bool {
         use CompLayoutAction::*;
-        matches!(
-            self,
-            FocusNext | FocusPrevious | FocusFirst | FocusLast | FocusColumnLeft | FocusColumnRight
-        )
+        matches!(self, FocusNext | FocusPrevious | FocusFirst | FocusLast)
+    }
+
+    fn requests_window_focus(self) -> bool {
+        self.cycles_windows() || matches!(self, Self::FocusColumnLeft | Self::FocusColumnRight)
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
@@ -999,7 +1000,15 @@ impl Alpenglowed {
                 .or_else(|| self.window_rect(win))
         });
         let area = self.output_workarea();
-        let active = self.active_window_ids();
+        // Fullscreen windows can take focus, but initial bufferless toplevels cannot.
+        let active = if action.cycles_windows() {
+            self.windows
+                .iter()
+                .filter_map(|(id, win)| mapped_window(win).map(|_| *id))
+                .collect()
+        } else {
+            self.active_window_ids()
+        };
         let effect = self.layout.apply(
             action,
             area,
