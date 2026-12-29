@@ -7,26 +7,26 @@ use std::collections::HashMap;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowMode {
-    #[serde(rename = "niri", alias = "niri_strip")]
-    NiriStrip,
     Tiling,
     Floating,
     Monocle,
     Stack,
     Center,
     Grid,
+    #[serde(alias = "niri")]
+    NiriStrip,
 }
 
 impl WindowMode {
     pub fn label(&self) -> &'static str {
         match self {
-            Self::NiriStrip => "niri",
             Self::Tiling => "tiling",
             Self::Floating => "floating",
             Self::Monocle => "monocle",
             Self::Stack => "stack",
             Self::Center => "center",
             Self::Grid => "grid",
+            Self::NiriStrip => "niri",
         }
     }
 
@@ -44,13 +44,13 @@ impl WindowMode {
 
     pub fn all() -> &'static [Self] {
         &[
-            Self::NiriStrip,
             Self::Tiling,
             Self::Floating,
             Self::Monocle,
             Self::Stack,
             Self::Center,
             Self::Grid,
+            Self::NiriStrip,
         ]
     }
 
@@ -183,6 +183,30 @@ mod tests {
     use super::*;
     use crate::de::DesktopAction;
     use crate::plugin::WindowTarget;
+
+    #[test]
+    fn window_modes_cycle_in_compositor_order() {
+        use WindowMode::*;
+        let modes = [Tiling, Floating, Monocle, Stack, Center, Grid, NiriStrip];
+        assert_eq!(WindowMode::all(), modes);
+        for (index, mode) in modes.iter().enumerate() {
+            assert_eq!(mode.next(), modes[(index + 1) % modes.len()]);
+        }
+    }
+
+    #[test]
+    fn niri_accepts_both_wire_names_but_sends_niri_strip() {
+        use crate::session::SessionRequest;
+        let canonical = r#"{"type":"set_window_mode","mode":"niri_strip"}"#;
+        for payload in [canonical, r#"{"type":"set_window_mode","mode":"niri"}"#] {
+            let request: SessionRequest = serde_json::from_str(payload).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), canonical);
+        }
+        assert_eq!(WindowMode::NiriStrip.label(), "niri");
+        for label in [" NIRI-Strip ", "strip", "scrollable", "columns"] {
+            assert_eq!(WindowMode::from_label(label), Some(WindowMode::NiriStrip));
+        }
+    }
 
     #[test]
     fn update_should_return_shell_action_when_query_starts_with_prompt() {
