@@ -6,6 +6,7 @@
 //! infecting every `impl` with anvil's `<BackendData: Backend>`.
 
 use std::{
+    io::Write,
     os::unix::net::UnixListener,
     path::PathBuf,
     process::{Child, Command},
@@ -28,7 +29,7 @@ use smithay::{
             Display, DisplayHandle, Resource,
         },
     },
-    utils::{Logical, Point, SERIAL_COUNTER},
+    utils::{Logical, Point, Serial, SERIAL_COUNTER},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         output::OutputManagerState,
@@ -327,12 +328,14 @@ pub fn parse_ipc_json(payload: &str) -> Option<CompIpcCommand> {
     }
 }
 
-pub type CompWindowRect = (usize, (i32, i32, i32, i32));
+type Rect = (i32, i32, i32, i32);
+pub type CompWindowRect = (usize, Rect);
 
 pub fn compute_niri_strip_rects(
-    workarea: (i32, i32, i32, i32),
+    workarea: Rect,
     columns: &[CompNiriColumn],
-    focused_index: usize,
+    reveal: Option<usize>,
+    mut viewport_x: i32,
     gap: i32,
 ) -> (Vec<CompWindowRect>, i32) {
     let (wx, wy, ww, wh) = workarea;
@@ -347,7 +350,7 @@ pub fn compute_niri_strip_rects(
     for (idx, col) in columns.iter().enumerate() {
         let col_w = ((inner_w as f64) * col.width.fraction()).round() as i32;
         let col_w = col_w.max(100);
-        if col.window_indices.contains(&focused_index) {
+        if reveal.is_some_and(|id| col.window_indices.contains(&id)) {
             focused_span = Some((cursor_x, col_w));
         }
         col_spans.push((cursor_x, col_w));
@@ -357,11 +360,8 @@ pub fn compute_niri_strip_rects(
         }
     }
     let strip_w = cursor_x;
-    let mut viewport_x = 0i32;
     if let Some((col_x, col_w)) = focused_span {
-        if col_x + col_w > inner_w {
-            viewport_x = (col_x + col_w - inner_w).max(0);
-        }
+        viewport_x = viewport_x.clamp(col_x + col_w - inner_w, col_x);
     }
     viewport_x = viewport_x.clamp(0, (strip_w - inner_w).max(0));
 
@@ -411,8 +411,7 @@ pub fn compute_window_rects(
                     window_indices: vec![i],
                 })
                 .collect();
-            let (rects, _) =
-                compute_niri_strip_rects(workarea, &cols, count.saturating_sub(1), gap);
+            let (rects, _) = compute_niri_strip_rects(workarea, &cols, Some(count - 1), 0, gap);
             rects.into_iter().map(|(_, r)| r).collect()
         }
         CompWindowMode::Monocle => (0..count)
@@ -497,20 +496,24 @@ pub fn compute_window_rects(
     }
 }
 
-pub fn snap_rect(
-    action: CompLayoutAction,
-    workarea: (i32, i32, i32, i32),
-) -> Option<(i32, i32, i32, i32)> {
+fn snap_rect(action: CompLayoutAction, step: u8, workarea: Rect) -> Option<Rect> {
     let (wx, wy, ww, wh) = workarea;
-    let hw = (ww / 2).max(120);
-    let hh = (wh / 2).max(90);
-    let tw = (ww / 3).max(100);
-    let two_tw = ((ww * 2) / 3).max(160);
+    let fraction = match step {
+        1 => 1.0 / 3.0,
+        2 => 2.0 / 3.0,
+        _ => 0.5,
+    };
+    let edge_w = ((ww as f64 * fraction).round() as i32).max(1);
+    let edge_h = ((wh as f64 * fraction).round() as i32).max(1);
+    let hw = (ww / 2).max(1);
+    let hh = (wh / 2).max(1);
+    let tw = (ww / 3).max(1);
+    let two_tw = ((ww * 2) / 3).max(1);
     match action {
-        CompLayoutAction::SnapLeftHalf => Some((wx, wy, hw, wh)),
-        CompLayoutAction::SnapRightHalf => Some((wx + ww - hw, wy, hw, wh)),
-        CompLayoutAction::SnapTopHalf => Some((wx, wy, ww, hh)),
-        CompLayoutAction::SnapBottomHalf => Some((wx, wy + wh - hh, ww, hh)),
+        CompLayoutAction::SnapLeftHalf => Some((wx, wy, edge_w, wh)),
+        CompLayoutAction::SnapRightHalf => Some((wx + ww - edge_w, wy, edge_w, wh)),
+        CompLayoutAction::SnapTopHalf => Some((wx, wy, ww, edge_h)),
+        CompLayoutAction::SnapBottomHalf => Some((wx, wy + wh - edge_h, ww, edge_h)),
         CompLayoutAction::SnapTopLeft => Some((wx, wy, hw, hh)),
         CompLayoutAction::SnapTopRight => Some((wx + ww - hw, wy, hw, hh)),
         CompLayoutAction::SnapBottomLeft => Some((wx, wy + wh - hh, hw, hh)),
@@ -520,15 +523,13 @@ pub fn snap_rect(
         CompLayoutAction::SnapLastThird => Some((wx + ww - tw, wy, tw, wh)),
         CompLayoutAction::SnapFirstTwoThirds => Some((wx, wy, two_tw, wh)),
         CompLayoutAction::SnapLastTwoThirds => Some((wx + ww - two_tw, wy, two_tw, wh)),
-        CompLayoutAction::Maximize | CompLayoutAction::ToggleFullscreen => Some((wx, wy, ww, wh)),
+        CompLayoutAction::Maximize => Some((wx, wy, ww, wh)),
         CompLayoutAction::AlmostMaximize => {
             let aw = ((ww as f64) * 0.92).round() as i32;
             let ah = ((wh as f64) * 0.92).round() as i32;
             Some((wx + (ww - aw) / 2, wy + (wh - ah) / 2, aw, ah))
         }
-        CompLayoutAction::ReasonableSize
-        | CompLayoutAction::Restore
-        | CompLayoutAction::CenterFocused => {
+        CompLayoutAction::ReasonableSize | CompLayoutAction::CenterFocused => {
             let rw = ((ww as f64) * 0.70).round() as i32;
             let rh = ((wh as f64) * 0.72).round() as i32;
             Some((wx + (ww - rw) / 2, wy + (wh - rh) / 2, rw, rh))
@@ -536,6 +537,9 @@ pub fn snap_rect(
         _ => None,
     }
 }
+
+mod layout;
+use layout::{CompLayout, WindowEffect};
 
 pub struct Alpenglowed {
     #[cfg_attr(not(feature = "winit"), allow(dead_code))]
@@ -556,17 +560,14 @@ pub struct Alpenglowed {
     pub seat_state: SeatState<Self>,
     pub data_device_state: DataDeviceState,
     pub seat: Seat<Self>,
+    pub last_press: Option<(Serial, WlSurface)>,
 
-    pub window_mode: CompWindowMode,
-    pub master_axis_row: bool,
-    pub master_ratio: f64,
+    layout: CompLayout,
     pub windows: Vec<(usize, Window)>,
     pub next_window_id: usize,
     // Stable window ID; zero means no window is focused.
     pub focused_index: usize,
-    pub niri_columns: Vec<CompNiriColumn>,
-    pub floating_surfaces: Vec<WlSurface>,
-    pub fullscreen_restore: Vec<(Window, (i32, i32, i32, i32))>,
+    pub fullscreen_restore: Vec<(Window, Rect)>,
     pub ipc_socket_path: Option<PathBuf>,
 
     /// Wakes the nested winit window to redraw without busy-spinning.
@@ -614,14 +615,11 @@ impl Alpenglowed {
             seat_state,
             data_device_state,
             seat,
-            window_mode: initial_mode,
-            master_axis_row: true,
-            master_ratio: 0.5,
+            last_press: None,
+            layout: CompLayout::new(initial_mode),
             windows: Vec::new(),
             next_window_id: 1,
             focused_index: 0,
-            niri_columns: Vec::new(),
-            floating_surfaces: Vec::new(),
             fullscreen_restore: Vec::new(),
             ipc_socket_path,
             redraw_ping: None,
@@ -642,7 +640,7 @@ impl Alpenglowed {
                 return (zone.loc.x, zone.loc.y, zone.size.w, zone.size.h);
             }
             if let Some(geo) = self.space.output_geometry(output) {
-                return (geo.loc.x, geo.loc.y, geo.size.w, geo.size.h);
+                return (geo.loc.x, geo.loc.y, geo.size.w.max(1), geo.size.h.max(1));
             }
         }
         (0, 0, 1440, 900)
@@ -698,12 +696,8 @@ impl Alpenglowed {
                 .iter()
                 .any(|(saved, _)| saved == win)
             {
-                if let Some(loc) = self.space.element_location(win) {
-                    let size = surface
-                        .with_pending_state(|state| state.size)
-                        .unwrap_or(win.geometry().size);
-                    self.fullscreen_restore
-                        .push((win.clone(), (loc.x, loc.y, size.w, size.h)));
+                if let Some(rect) = self.window_rect(win) {
+                    self.fullscreen_restore.push((win.clone(), rect));
                 }
             }
         }
@@ -726,158 +720,79 @@ impl Alpenglowed {
         self.queue_redraw();
     }
 
-    fn tiled_window_ids(&self) -> Vec<usize> {
+    fn window_rect(&self, win: &Window) -> Option<Rect> {
+        let loc = self.space.element_location(win)?;
+        // A second shortcut may arrive before the client commits its new size.
+        let size = win
+            .toplevel()
+            .and_then(|surface| surface.with_pending_state(|state| state.size))
+            .unwrap_or_else(|| win.geometry().size);
+        Some((loc.x, loc.y, size.w, size.h))
+    }
+
+    fn active_window_ids(&self) -> Vec<usize> {
         self.windows
             .iter()
             .filter(|(_, win)| {
-                win.toplevel()
-                    .map(|surface| !self.floating_surfaces.contains(surface.wl_surface()))
-                    .unwrap_or(true)
+                !win.toplevel().is_some_and(|surface| {
+                    surface
+                        .with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen))
+                })
             })
             .map(|(id, _)| *id)
             .collect()
     }
 
     pub fn relayout(&mut self) {
-        let workarea = self.output_workarea();
-        let all_windows = self.windows.clone();
-        if all_windows.is_empty() {
-            self.focused_index = 0;
-            self.niri_columns.clear();
-            self.queue_redraw();
-            return;
-        }
-        if !all_windows.iter().any(|(id, _)| *id == self.focused_index) {
-            self.focused_index = all_windows[all_windows.len() - 1].0;
+        let live: Vec<_> = self.windows.iter().map(|(id, _)| *id).collect();
+        self.layout.sync_windows(&live);
+        if !live.contains(&self.focused_index) {
+            self.focused_index = live.last().copied().unwrap_or(0);
         }
 
-        let mut layout_windows = Vec::new();
-        for (id, win) in &all_windows {
-            if let Some(toplevel) = win.toplevel() {
-                if toplevel
-                    .with_pending_state(|s| s.states.contains(xdg_toplevel::State::Fullscreen))
-                {
-                    self.set_fullscreen(toplevel, true, None);
-                    continue;
-                }
-            }
-            layout_windows.push((*id, win.clone()));
-        }
-
-        if matches!(
-            self.window_mode,
-            CompWindowMode::Floating | CompWindowMode::Stack
-        ) {
-            let rects = compute_window_rects(
-                self.window_mode,
-                workarea,
-                layout_windows.len(),
-                self.master_axis_row,
-                self.master_ratio,
-                8,
-            );
-            for ((_, win), (x, y, w, h)) in layout_windows.iter().zip(rects) {
-                if let Some(toplevel) = win.toplevel() {
-                    toplevel.with_pending_state(|state| {
-                        state.size = Some((w, h).into());
-                    });
-                    toplevel.send_configure();
-                }
-                self.space.map_element(win.clone(), (x, y), false);
-            }
-            self.focus_window_at(self.focused_index);
-            self.queue_redraw();
-            return;
-        }
-
-        let tiled_windows: Vec<(usize, Window)> = layout_windows
+        let active = self.active_window_ids();
+        let fullscreen: Vec<_> = self
+            .windows
             .iter()
-            .filter(|(_, w)| {
-                w.toplevel()
-                    .map(|t| !self.floating_surfaces.contains(t.wl_surface()))
-                    .unwrap_or(true)
-            })
-            .cloned()
+            .filter(|(id, _)| !active.contains(id))
+            .filter_map(|(_, win)| win.toplevel().cloned())
             .collect();
-
-        let tiled_ids: Vec<usize> = tiled_windows.iter().map(|(id, _)| *id).collect();
-        self.sync_niri_columns(&self.tiled_window_ids());
-
-        if self.window_mode == CompWindowMode::NiriStrip {
-            // Fullscreen keeps its column membership for when it is restored,
-            // but does not consume strip space while covering the output.
-            let mut layout_columns = self.niri_columns.clone();
-            for col in &mut layout_columns {
-                col.window_indices.retain(|id| tiled_ids.contains(id));
-            }
-            layout_columns.retain(|col| !col.window_indices.is_empty());
-            let (indexed_rects, _) =
-                compute_niri_strip_rects(workarea, &layout_columns, self.focused_index, 8);
-            for (win_idx, (x, y, w, h)) in indexed_rects {
-                if let Some((_, win)) = tiled_windows.iter().find(|(id, _)| *id == win_idx) {
-                    if let Some(toplevel) = win.toplevel() {
-                        toplevel.with_pending_state(|state| {
-                            state.size = Some((w, h).into());
-                            state.states.set(xdg_toplevel::State::TiledLeft);
-                            state.states.set(xdg_toplevel::State::TiledRight);
-                            state.states.set(xdg_toplevel::State::TiledTop);
-                            state.states.set(xdg_toplevel::State::TiledBottom);
-                        });
-                        toplevel.send_configure();
-                    }
-                    self.space.map_element(win.clone(), (x, y), false);
-                }
-            }
-            self.focus_window_at(self.focused_index);
-            self.queue_redraw();
-            return;
+        for surface in fullscreen {
+            self.set_fullscreen(&surface, true, None);
         }
 
-        let rects = compute_window_rects(
-            self.window_mode,
-            workarea,
-            tiled_windows.len(),
-            self.master_axis_row,
-            self.master_ratio,
-            8,
-        );
-
-        for ((_, win), (x, y, w, h)) in tiled_windows.iter().zip(rects) {
+        let workarea = self.output_workarea();
+        for (id, (x, y, w, h)) in self
+            .layout
+            .rectangles(workarea, &active, self.focused_index)
+        {
+            let Some((_, win)) = self.windows.iter().find(|(other, _)| *other == id) else {
+                continue;
+            };
             if let Some(toplevel) = win.toplevel() {
+                let floating = self.layout.is_floating(id);
                 toplevel.with_pending_state(|state| {
                     state.size = Some((w, h).into());
-                    state.states.set(xdg_toplevel::State::TiledLeft);
-                    state.states.set(xdg_toplevel::State::TiledRight);
-                    state.states.set(xdg_toplevel::State::TiledTop);
-                    state.states.set(xdg_toplevel::State::TiledBottom);
+                    for edge in [
+                        xdg_toplevel::State::TiledLeft,
+                        xdg_toplevel::State::TiledRight,
+                        xdg_toplevel::State::TiledTop,
+                        xdg_toplevel::State::TiledBottom,
+                    ] {
+                        if floating {
+                            state.states.unset(edge);
+                        } else {
+                            state.states.set(edge);
+                        }
+                    }
                 });
-                toplevel.send_configure();
+                toplevel.send_pending_configure();
             }
             self.space.map_element(win.clone(), (x, y), false);
         }
 
         self.focus_window_at(self.focused_index);
         self.queue_redraw();
-    }
-
-    fn sync_niri_columns(&mut self, tiled_ids: &[usize]) {
-        for col in &mut self.niri_columns {
-            col.window_indices.retain(|idx| tiled_ids.contains(idx));
-        }
-        self.niri_columns
-            .retain(|col| !col.window_indices.is_empty());
-        for &idx in tiled_ids {
-            if !self
-                .niri_columns
-                .iter()
-                .any(|c| c.window_indices.contains(&idx))
-            {
-                self.niri_columns.push(CompNiriColumn {
-                    width: CompColumnWidth::OneHalf,
-                    window_indices: vec![idx],
-                });
-            }
-        }
     }
 
     pub fn focus_window_at(&mut self, id: usize) {
@@ -901,352 +816,101 @@ impl Alpenglowed {
     }
 
     pub fn apply_layout_action(&mut self, action: CompLayoutAction) {
-        let windows = self.windows.clone();
-        let count = windows.len();
-        let focused_position = windows
-            .iter()
-            .position(|(id, _)| *id == self.focused_index)
-            .unwrap_or(0);
-        let focused = windows
+        let focused = self
+            .windows
             .iter()
             .find(|(id, _)| *id == self.focused_index)
             .map(|(_, win)| win.clone());
-
-        if matches!(
+        let current = focused.as_ref().and_then(|win| {
+            self.fullscreen_restore
+                .iter()
+                .find(|(saved, _)| saved == win)
+                .map(|(_, rect)| *rect)
+                .or_else(|| self.window_rect(win))
+        });
+        let area = self.output_workarea();
+        let active = self.active_window_ids();
+        let effect = self.layout.apply(
             action,
-            CompLayoutAction::Restore | CompLayoutAction::ToggleFullscreen
-        ) {
-            if let Some(win) = &focused {
-                if let Some(toplevel) = win.toplevel() {
-                    if action == CompLayoutAction::Restore {
-                        self.floating_surfaces
-                            .retain(|s| s != toplevel.wl_surface());
-                        self.set_fullscreen(toplevel, false, None);
-                    } else {
-                        let was_fullscreen = toplevel.with_pending_state(|s| {
-                            s.states.contains(xdg_toplevel::State::Fullscreen)
-                        });
-                        self.set_fullscreen(toplevel, !was_fullscreen, None);
-                    }
-                    self.relayout();
+            area,
+            &mut self.windows,
+            &active,
+            &mut self.focused_index,
+            current,
+        );
+        if let Some(surface) = focused.as_ref().and_then(Window::toplevel) {
+            match effect {
+                WindowEffect::Close => {
+                    surface.send_close();
+                    return;
                 }
+                WindowEffect::Fullscreen(enabled) => self.set_fullscreen(surface, enabled, None),
+                WindowEffect::Relayout => {}
             }
-            return;
         }
-
-        if let Some((sx, sy, sw, sh)) = snap_rect(action, self.output_workarea()) {
-            if let Some(win) = focused.clone() {
-                if let Some(toplevel) = win.toplevel() {
-                    self.set_fullscreen(toplevel, false, None);
-                    let wl_surf = toplevel.wl_surface().clone();
-                    if !self.floating_surfaces.contains(&wl_surf) {
-                        self.floating_surfaces.push(wl_surf);
-                    }
-                    toplevel.with_pending_state(|state| {
-                        state.size = Some((sw, sh).into());
-                        state.states.unset(xdg_toplevel::State::Fullscreen);
-                    });
-                    toplevel.send_configure();
-                }
-                self.space.map_element(win.clone(), (sx, sy), true);
-                self.queue_redraw();
-            }
-            return;
-        }
-
-        match action {
-            CompLayoutAction::SplitRow => {
-                self.master_axis_row = true;
-                self.relayout();
-            }
-            CompLayoutAction::SplitColumn => {
-                self.master_axis_row = false;
-                self.relayout();
-            }
-            CompLayoutAction::FlipAxis => {
-                self.master_axis_row = !self.master_axis_row;
-                self.relayout();
-            }
-            CompLayoutAction::Reset | CompLayoutAction::BalancePanes => {
-                self.master_ratio = 0.5;
-                self.niri_columns.clear();
-                self.floating_surfaces.clear();
-                self.relayout();
-            }
-            CompLayoutAction::GrowFocused | CompLayoutAction::ExpandWindow => {
-                self.master_ratio = (self.master_ratio + 0.05).clamp(0.2, 0.8);
-                self.relayout();
-            }
-            CompLayoutAction::ShrinkFocused | CompLayoutAction::ContractWindow => {
-                self.master_ratio = (self.master_ratio - 0.05).clamp(0.2, 0.8);
-                self.relayout();
-            }
-            CompLayoutAction::FocusColumnLeft | CompLayoutAction::ScrollViewportLeft => {
-                if focused_position > 0 {
-                    self.focus_window_at(windows[focused_position - 1].0);
-                    self.relayout();
-                }
-            }
-            CompLayoutAction::FocusColumnRight | CompLayoutAction::ScrollViewportRight => {
-                if focused_position + 1 < count {
-                    self.focus_window_at(windows[focused_position + 1].0);
-                    self.relayout();
-                }
-            }
-            CompLayoutAction::MoveColumnLeft => {
-                self.sync_niri_columns(&self.tiled_window_ids());
-                if let Some(pos) = self
-                    .niri_columns
-                    .iter()
-                    .position(|c| c.window_indices.contains(&self.focused_index))
-                {
-                    if pos > 0 {
-                        self.niri_columns.swap(pos, pos - 1);
-                    }
-                }
-                self.relayout();
-            }
-            CompLayoutAction::MoveColumnRight => {
-                self.sync_niri_columns(&self.tiled_window_ids());
-                if let Some(pos) = self
-                    .niri_columns
-                    .iter()
-                    .position(|c| c.window_indices.contains(&self.focused_index))
-                {
-                    if pos + 1 < self.niri_columns.len() {
-                        self.niri_columns.swap(pos, pos + 1);
-                    }
-                }
-                self.relayout();
-            }
-            CompLayoutAction::CycleColumnWidth => {
-                self.sync_niri_columns(&self.tiled_window_ids());
-                if let Some(col) = self
-                    .niri_columns
-                    .iter_mut()
-                    .find(|c| c.window_indices.contains(&self.focused_index))
-                {
-                    col.width = col.width.next();
-                }
-                self.relayout();
-            }
-            CompLayoutAction::MaximizeColumn => {
-                self.sync_niri_columns(&self.tiled_window_ids());
-                if let Some(col) = self
-                    .niri_columns
-                    .iter_mut()
-                    .find(|c| c.window_indices.contains(&self.focused_index))
-                {
-                    col.width = if col.width == CompColumnWidth::Full {
-                        CompColumnWidth::OneHalf
-                    } else {
-                        CompColumnWidth::Full
-                    };
-                }
-                self.relayout();
-            }
-            CompLayoutAction::ConsumeWindowIntoColumn => {
-                self.sync_niri_columns(&self.tiled_window_ids());
-                if let Some(pos) = self
-                    .niri_columns
-                    .iter()
-                    .position(|c| c.window_indices.contains(&self.focused_index))
-                {
-                    let donor = if pos + 1 < self.niri_columns.len() {
-                        Some(pos + 1)
-                    } else if pos > 0 {
-                        Some(pos - 1)
-                    } else {
-                        None
-                    };
-                    if let Some(d) = donor {
-                        if !self.niri_columns[d].window_indices.is_empty() {
-                            let idx = self.niri_columns[d].window_indices.remove(0);
-                            self.niri_columns[pos].window_indices.push(idx);
-                            if self.niri_columns[d].window_indices.is_empty() {
-                                self.niri_columns.remove(d);
-                            }
-                        }
-                    }
-                }
-                self.relayout();
-            }
-            CompLayoutAction::ExpelWindowFromColumn => {
-                self.sync_niri_columns(&self.tiled_window_ids());
-                if let Some(pos) = self
-                    .niri_columns
-                    .iter()
-                    .position(|c| c.window_indices.contains(&self.focused_index))
-                {
-                    if self.niri_columns[pos].window_indices.len() > 1 {
-                        let w = self.niri_columns[pos].width;
-                        let focused = self.focused_index;
-                        self.niri_columns[pos]
-                            .window_indices
-                            .retain(|&i| i != focused);
-                        self.niri_columns.insert(
-                            pos + 1,
-                            CompNiriColumn {
-                                width: w,
-                                window_indices: vec![focused],
-                            },
-                        );
-                    }
-                }
-                self.relayout();
-            }
-            CompLayoutAction::FocusNext
-            | CompLayoutAction::MoveRight
-            | CompLayoutAction::MoveDown
-            | CompLayoutAction::NextDisplay => {
-                if count > 0 {
-                    self.focus_window_at(windows[(focused_position + 1) % count].0);
-                    self.relayout();
-                }
-            }
-            CompLayoutAction::FocusPrevious
-            | CompLayoutAction::MoveLeft
-            | CompLayoutAction::MoveUp
-            | CompLayoutAction::PreviousDisplay => {
-                if count > 0 {
-                    let prev = if focused_position == 0 {
-                        count - 1
-                    } else {
-                        focused_position - 1
-                    };
-                    self.focus_window_at(windows[prev].0);
-                    self.relayout();
-                }
-            }
-            CompLayoutAction::FocusFirst => {
-                if count > 0 {
-                    self.focus_window_at(windows[0].0);
-                    self.relayout();
-                }
-            }
-            CompLayoutAction::FocusLast => {
-                if count > 0 {
-                    self.focus_window_at(windows[count - 1].0);
-                    self.relayout();
-                }
-            }
-            CompLayoutAction::CloseFocused => {
-                if let Some(win) = &focused {
-                    if let Some(toplevel) = win.toplevel() {
-                        toplevel.send_close();
-                    }
-                }
-            }
-            CompLayoutAction::ToggleFloat => {
-                if let Some(win) = &focused {
-                    if let Some(toplevel) = win.toplevel() {
-                        let surf = toplevel.wl_surface().clone();
-                        if let Some(pos) = self.floating_surfaces.iter().position(|s| s == &surf) {
-                            self.floating_surfaces.remove(pos);
-                        } else {
-                            self.floating_surfaces.push(surf);
-                        }
-                    }
-                }
-                self.relayout();
-            }
-            CompLayoutAction::NudgeLeft
-            | CompLayoutAction::NudgeRight
-            | CompLayoutAction::NudgeUp
-            | CompLayoutAction::NudgeDown => {
-                let (dx, dy) = match action {
-                    CompLayoutAction::NudgeLeft => (-24, 0),
-                    CompLayoutAction::NudgeRight => (24, 0),
-                    CompLayoutAction::NudgeUp => (0, -24),
-                    CompLayoutAction::NudgeDown => (0, 24),
-                    _ => (0, 0),
-                };
-                if let Some(win) = focused {
-                    if let Some(loc) = self.space.element_location(&win) {
-                        self.space.map_element(win, (loc.x + dx, loc.y + dy), true);
-                        self.queue_redraw();
-                    }
-                }
-            }
-            CompLayoutAction::CycleRoomLayout => {
-                self.window_mode = self.window_mode.next();
-                self.relayout();
-            }
-            CompLayoutAction::EnterRoomFocus => {
-                self.window_mode = CompWindowMode::Tiling;
-                self.relayout();
-            }
-            CompLayoutAction::EnterRoomStack => {
-                self.window_mode = CompWindowMode::Stack;
-                self.relayout();
-            }
-            CompLayoutAction::EnterRoomColumns => {
-                self.window_mode = CompWindowMode::NiriStrip;
-                self.relayout();
-            }
-            CompLayoutAction::EnterRoomGrid => {
-                self.window_mode = CompWindowMode::Grid;
-                self.relayout();
-            }
-            _ => {}
-        }
+        self.relayout();
     }
 
-    pub fn handle_ipc_command(&mut self, cmd: CompIpcCommand) {
+    pub fn handle_ipc_command(&mut self, cmd: CompIpcCommand) -> Result<(), String> {
         match cmd {
             CompIpcCommand::SetWindowMode(mode) => {
                 tracing::info!(mode = mode.label(), "compositor window mode updated");
-                self.window_mode = mode;
+                self.layout.set_mode(mode);
                 self.relayout();
             }
             CompIpcCommand::CycleWindowMode => {
-                self.window_mode = self.window_mode.next();
+                self.layout.set_mode(self.layout.mode.next());
                 tracing::info!(
-                    mode = self.window_mode.label(),
+                    mode = self.layout.mode.label(),
                     "compositor window mode cycled"
                 );
                 self.relayout();
             }
             CompIpcCommand::FocusWindow(id) => {
-                self.focus_window_at(id);
+                if !self.windows.iter().any(|(window_id, _)| *window_id == id) {
+                    return Err(format!("unknown window {id}"));
+                }
+                self.layout.reveal_focus();
+                self.focused_index = id;
                 self.relayout();
             }
             CompIpcCommand::Layout(action) => {
                 self.apply_layout_action(action);
             }
             CompIpcCommand::DesktopAction(action) => match action.as_str() {
-                "apps" => {
-                    self.spawn_tinycast_bar();
-                }
+                "apps" => self
+                    .spawn_tinycast_bar()
+                    .map_err(|e| format!("could not start launcher: {e}"))?,
                 "terminal" => {
-                    if let Ok(child) = Command::new("foot")
+                    let child = Command::new("foot")
                         .spawn()
                         .or_else(|_| Command::new("alacritty").spawn())
                         .or_else(|_| Command::new("kitty").spawn())
-                    {
-                        reap_child(child);
-                    }
+                        .map_err(|e| format!("could not start terminal: {e}"))?;
+                    reap_child(child);
                 }
                 "logout" => {
                     self.loop_signal.stop();
                 }
                 _ => {
-                    tracing::debug!(action = %action, "received desktop action over IPC");
+                    return Err(format!(
+                        "alpenglowed-comp does not implement desktop action `{action}`"
+                    ))
                 }
             },
         }
+        Ok(())
     }
 
-    pub fn spawn_tinycast_bar(&self) {
+    pub fn spawn_tinycast_bar(&self) -> std::io::Result<()> {
         let bin = std::env::var("ALPENGLOWED_BIN").unwrap_or_else(|_| "alpenglowed".to_string());
         let mut cmd = Command::new(bin);
         cmd.env("WAYLAND_DISPLAY", &self.socket_name);
         if let Some(ref ipc) = self.ipc_socket_path {
             cmd.env("ALPENGLOW_SESSION_CONTROL", ipc);
         }
-        if let Ok(child) = cmd.spawn() {
-            reap_child(child);
-        }
+        reap_child(cmd.spawn()?);
+        Ok(())
     }
 
     fn init_ipc_socket(event_loop: &mut EventLoop<'static, Self>) -> Option<PathBuf> {
@@ -1282,14 +946,19 @@ impl Alpenglowed {
                     let _ = handle.insert_source(
                         Generic::new(stream, Interest::READ, Mode::Level),
                         move |_, stream, state| {
-                            match line.read(&mut &**stream) {
+                            let result = match line.read(&mut &**stream) {
                                 Ok(None) => return Ok(PostAction::Continue),
-                                Ok(Some(payload)) => {
-                                    if let Some(cmd) = parse_ipc_json(&payload) {
-                                        state.handle_ipc_command(cmd);
-                                    }
-                                }
-                                Err(_) => {}
+                                Ok(Some(payload)) => parse_ipc_json(&payload)
+                                    .ok_or_else(|| "invalid command".to_string())
+                                    .and_then(|cmd| state.handle_ipc_command(cmd)),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            // A disconnected or stalled client must not stall other Wayland events.
+                            let mut peer = &**stream;
+                            if let Err(error) = result {
+                                let _ = writeln!(peer, "error: {error}");
+                            } else {
+                                let _ = peer.write_all(b"ok\n");
                             }
                             Ok(PostAction::Remove)
                         },
@@ -1433,7 +1102,7 @@ mod tests {
                 window_indices: vec![99],
             },
         ];
-        let (rects, viewport) = compute_niri_strip_rects((0, 0, 1200, 800), &cols, 99, 0);
+        let (rects, viewport) = compute_niri_strip_rects((0, 0, 1200, 800), &cols, Some(99), 0, 0);
         assert_eq!(
             rects.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
             vec![10, 42, 99]
@@ -1468,7 +1137,7 @@ mod tests {
                 window_indices: vec![2],
             },
         ];
-        let (rects, viewport_x) = compute_niri_strip_rects(workarea, &cols, 2, 0);
+        let (rects, viewport_x) = compute_niri_strip_rects(workarea, &cols, Some(2), 0, 0);
         assert_eq!(rects.len(), 3);
         assert!(viewport_x > 0);
         // First two windows are stacked vertically in column 0
@@ -1480,19 +1149,19 @@ mod tests {
     fn snap_rect_should_position_halves_quarters_and_thirds() {
         let workarea = (0, 0, 1200, 800);
         assert_eq!(
-            snap_rect(CompLayoutAction::SnapLeftHalf, workarea),
+            snap_rect(CompLayoutAction::SnapLeftHalf, 0, workarea),
             Some((0, 0, 600, 800))
         );
         assert_eq!(
-            snap_rect(CompLayoutAction::SnapRightHalf, workarea),
+            snap_rect(CompLayoutAction::SnapRightHalf, 0, workarea),
             Some((600, 0, 600, 800))
         );
         assert_eq!(
-            snap_rect(CompLayoutAction::SnapBottomRight, workarea),
+            snap_rect(CompLayoutAction::SnapBottomRight, 0, workarea),
             Some((600, 400, 600, 400))
         );
         assert_eq!(
-            snap_rect(CompLayoutAction::SnapFirstThird, workarea),
+            snap_rect(CompLayoutAction::SnapFirstThird, 0, workarea),
             Some((0, 0, 400, 800))
         );
     }

@@ -118,7 +118,11 @@ impl Alpenglowed {
                     },
                 );
                 if let Some(cmd) = intercepted {
-                    self.handle_ipc_command(cmd);
+                    if let Err(error) = self.handle_ipc_command(cmd) {
+                        tracing::warn!(%error, "keybinding command failed");
+                    }
+                } else if press_state == KeyState::Pressed {
+                    self.last_press = keyboard.current_focus().map(|surface| (serial, surface));
                 }
             }
             InputEvent::PointerMotionAbsolute { event } => {
@@ -165,6 +169,9 @@ impl Alpenglowed {
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
+                if state == ButtonState::Pressed {
+                    self.last_press = pointer.current_focus().map(|surface| (serial, surface));
+                }
                 pointer.button(
                     self,
                     &ButtonEvent {

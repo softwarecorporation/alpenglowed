@@ -326,43 +326,36 @@ mod greetd {
         .write_to(&mut stream)
         .map_err(|e| format!("create_session: {e}"))?;
 
+        let result = authenticate(&mut stream, password);
+        if result.is_err() {
+            // Cancellation is best effort; report the original authentication or I/O error.
+            let _ = Request::CancelSession.write_to(&mut stream);
+        }
+        result
+    }
+
+    fn authenticate(stream: &mut UnixStream, password: &str) -> Result<(), String> {
         let cmd =
             crate::session_command_from(std::env::var("ALPENGLOW_SESSION_CMD").ok().as_deref());
 
         loop {
-            let msg = Response::read_from(&mut stream).map_err(|e| {
-                let _ = Request::CancelSession.write_to(&mut stream);
-                format!("recv: {e}")
-            })?;
+            let msg = Response::read_from(stream).map_err(|e| format!("recv: {e}"))?;
             match msg {
                 Response::Success => {
                     Request::StartSession { cmd, env: vec![] }
-                        .write_to(&mut stream)
-                        .map_err(|e| {
-                            let _ = Request::CancelSession.write_to(&mut stream);
-                            format!("start_session: {e}")
-                        })?;
-                    let started = Response::read_from(&mut stream).map_err(|e| {
-                        let _ = Request::CancelSession.write_to(&mut stream);
-                        format!("recv: {e}")
-                    })?;
+                        .write_to(stream)
+                        .map_err(|e| format!("start_session: {e}"))?;
+                    let started = Response::read_from(stream).map_err(|e| format!("recv: {e}"))?;
                     return match started {
                         Response::Success => Ok(()),
-                        Response::Error { description, .. } => {
-                            let _ = Request::CancelSession.write_to(&mut stream);
-                            Err(description)
-                        }
-                        other => {
-                            let _ = Request::CancelSession.write_to(&mut stream);
-                            Err(format!("unexpected after start: {other:?}"))
-                        }
+                        Response::Error { description, .. } => Err(description),
+                        other => Err(format!("unexpected after start: {other:?}")),
                     };
                 }
                 Response::Error {
                     error_type,
                     description,
                 } => {
-                    let _ = Request::CancelSession.write_to(&mut stream);
                     return Err(match error_type {
                         ErrorType::AuthError => "Authentication failed".into(),
                         ErrorType::Error => description,
@@ -379,11 +372,8 @@ mod greetd {
                         AuthMessageType::Info | AuthMessageType::Error => None,
                     };
                     Request::PostAuthMessageResponse { response: answer }
-                        .write_to(&mut stream)
-                        .map_err(|e| {
-                            let _ = Request::CancelSession.write_to(&mut stream);
-                            format!("post_auth: {e}")
-                        })?;
+                        .write_to(stream)
+                        .map_err(|e| format!("post_auth: {e}"))?;
                 }
             }
         }

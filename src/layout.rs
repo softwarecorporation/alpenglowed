@@ -426,32 +426,18 @@ impl RoomLayoutKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WindowCycleRecord {
-    pub window_id: usize,
-    pub last_action: LayoutAction,
-    pub step: usize,
-    pub restore_floating: bool,
-    pub restore_rect: (f32, f32, f32, f32),
+#[derive(Debug, Clone)]
+struct WindowCycleRecord {
+    last_action: LayoutAction,
+    step: usize,
+    restore_floating: bool,
+    restore_rect: (f32, f32, f32, f32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NiriColumn {
     pub width: ColumnWidth,
     pub window_ids: Vec<usize>,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct WindowGeometry {
-    pub id: usize,
-    pub title: String,
-    pub focused: bool,
-    pub floating: bool,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
 }
 
 #[derive(Debug, Clone)]
@@ -465,7 +451,6 @@ pub struct LayoutState {
     columns: Vec<NiriColumn>,
     viewport_x: f32,
     room_layout: RoomLayoutKind,
-    cycle_memory: Option<WindowCycleRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -474,7 +459,7 @@ pub enum LayoutView {
     Container(LayoutContainerView),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayoutWindowView {
     pub id: usize,
     pub title: String,
@@ -511,6 +496,7 @@ struct WindowNode {
     title: String,
     detail: String,
     floating: bool,
+    cycle_memory: Option<WindowCycleRecord>,
     x: f32,
     y: f32,
     width: f32,
@@ -551,6 +537,7 @@ impl LayoutState {
                                         title: "Workspace".to_string(),
                                         detail: "Ready".to_string(),
                                         floating: false,
+                                        cycle_memory: None,
                                         x: 72.,
                                         y: 72.,
                                         width: 420.,
@@ -564,6 +551,7 @@ impl LayoutState {
                                         title: "Shell".to_string(),
                                         detail: "Ready".to_string(),
                                         floating: false,
+                                        cycle_memory: None,
                                         x: 112.,
                                         y: 112.,
                                         width: 420.,
@@ -580,6 +568,7 @@ impl LayoutState {
                             title: "Scratch".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 100.,
                             y: 100.,
                             width: 420.,
@@ -593,6 +582,7 @@ impl LayoutState {
                             title: "Inspector".to_string(),
                             detail: "Ready".to_string(),
                             floating: true,
+                            cycle_memory: None,
                             x: 920.,
                             y: 120.,
                             width: 380.,
@@ -618,7 +608,6 @@ impl LayoutState {
             ],
             viewport_x: 0.0,
             room_layout: RoomLayoutKind::Auto,
-            cycle_memory: None,
         }
     }
 
@@ -634,6 +623,7 @@ impl LayoutState {
                             title: "Workspace".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 72.,
                             y: 72.,
                             width: 420.,
@@ -647,6 +637,7 @@ impl LayoutState {
                             title: "Scratch".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 100.,
                             y: 100.,
                             width: 420.,
@@ -672,14 +663,16 @@ impl LayoutState {
             ],
             viewport_x: 0.0,
             room_layout: RoomLayoutKind::Auto,
-            cycle_memory: None,
         }
     }
 
-    #[cfg(test)]
     pub fn set_workarea(&mut self, width: f32, height: f32) {
-        self.workarea_width = width.max(320.0);
-        self.workarea_height = height.max(240.0);
+        let size = (width.max(320.0), height.max(240.0));
+        // A repaint at the same size must not undo manual strip scrolling.
+        if (self.workarea_width, self.workarea_height) == size {
+            return;
+        }
+        (self.workarea_width, self.workarea_height) = size;
         self.ensure_focused_column_visible(self.gap);
     }
 
@@ -718,7 +711,14 @@ impl LayoutState {
             LayoutAction::SplitRow => self.split(Axis::Row),
             LayoutAction::SplitColumn => self.split(Axis::Column),
             LayoutAction::FlipAxis => flip_axes(&mut self.root),
-            LayoutAction::Reset => *self = Self::seed(),
+            LayoutAction::Reset => {
+                *self = Self {
+                    workarea_width: self.workarea_width,
+                    workarea_height: self.workarea_height,
+                    gap: self.gap,
+                    ..Self::seed()
+                };
+            }
             LayoutAction::NudgeLeft => self.nudge_focused(-24., 0.),
             LayoutAction::NudgeRight => self.nudge_focused(24., 0.),
             LayoutAction::NudgeUp => self.nudge_focused(0., -24.),
@@ -891,8 +891,7 @@ impl LayoutState {
         true
     }
 
-    #[cfg(test)]
-    pub fn compute_geometries(&self, mode: &WindowMode) -> Vec<WindowGeometry> {
+    pub fn compute_geometries(&self, mode: &WindowMode) -> Vec<LayoutWindowView> {
         let w = self.workarea_width.max(320.0);
         let h = self.workarea_height.max(240.0);
         let pad = self.gap;
@@ -902,34 +901,24 @@ impl LayoutState {
         let inner_h = (h - pad * 2.0).max(100.0);
 
         match mode {
-            WindowMode::Monocle => {
-                let mut out = Vec::new();
-                for win in self.windows() {
-                    out.push(WindowGeometry {
-                        id: win.id,
-                        title: win.title,
-                        focused: win.focused,
-                        floating: false,
-                        x: inner_x,
-                        y: inner_y,
-                        width: inner_w,
-                        height: inner_h,
-                    });
-                }
-                out
-            }
+            WindowMode::Monocle => self
+                .windows()
+                .into_iter()
+                .map(|win| LayoutWindowView {
+                    floating: false,
+                    x: inner_x,
+                    y: inner_y,
+                    width: inner_w,
+                    height: inner_h,
+                    ..win
+                })
+                .collect(),
             WindowMode::Floating | WindowMode::Stack | WindowMode::Center => self
                 .windows()
                 .into_iter()
-                .map(|win| WindowGeometry {
-                    id: win.id,
-                    title: win.title,
-                    focused: win.focused,
+                .map(|win| LayoutWindowView {
                     floating: true,
-                    x: win.x,
-                    y: win.y,
-                    width: win.width,
-                    height: win.height,
+                    ..win
                 })
                 .collect(),
             WindowMode::NiriStrip => {
@@ -952,9 +941,10 @@ impl LayoutState {
                             } else {
                                 cell_h
                             };
-                            out.push(WindowGeometry {
+                            out.push(LayoutWindowView {
                                 id: win.id,
                                 title: win.title.clone(),
+                                detail: win.detail.clone(),
                                 focused: win.id == self.focused,
                                 floating: false,
                                 x: screen_x,
@@ -966,18 +956,7 @@ impl LayoutState {
                     }
                     cursor_x += col_w + pad;
                 }
-                for win in self.view().floating_windows() {
-                    out.push(WindowGeometry {
-                        id: win.id,
-                        title: win.title,
-                        focused: win.focused,
-                        floating: true,
-                        x: win.x,
-                        y: win.y,
-                        width: win.width,
-                        height: win.height,
-                    });
-                }
+                out.extend(self.view().floating_windows());
                 out
             }
             WindowMode::Tiling | WindowMode::Grid => {
@@ -988,18 +967,7 @@ impl LayoutState {
                         &tiled, inner_x, inner_y, inner_w, inner_h, pad, &mut out,
                     );
                 }
-                for win in view.floating_windows() {
-                    out.push(WindowGeometry {
-                        id: win.id,
-                        title: win.title,
-                        focused: win.focused,
-                        floating: true,
-                        x: win.x,
-                        y: win.y,
-                        width: win.width,
-                        height: win.height,
-                    });
-                }
+                out.extend(view.floating_windows());
                 out
             }
         }
@@ -1321,27 +1289,24 @@ impl LayoutState {
     }
 
     fn capture_restore_point(&mut self, action: LayoutAction) -> usize {
-        let focused = self.focused;
-        if let Some(mem) = &mut self.cycle_memory {
-            if mem.window_id == focused {
-                if mem.last_action == action {
-                    mem.step = (mem.step + 1) % 3;
-                } else {
-                    mem.last_action = action;
-                    mem.step = 0;
-                }
-                return mem.step;
+        let Some(window) = find_mut(&mut self.root, self.focused) else {
+            return 0;
+        };
+        if let Some(mem) = &mut window.cycle_memory {
+            if mem.last_action == action {
+                mem.step = (mem.step + 1) % 3;
+            } else {
+                mem.last_action = action;
+                mem.step = 0;
             }
+            return mem.step;
         }
-        if let Some(window) = find_mut(&mut self.root, focused) {
-            self.cycle_memory = Some(WindowCycleRecord {
-                window_id: focused,
-                last_action: action,
-                step: 0,
-                restore_floating: window.floating,
-                restore_rect: (window.x, window.y, window.width, window.height),
-            });
-        }
+        window.cycle_memory = Some(WindowCycleRecord {
+            last_action: action,
+            step: 0,
+            restore_floating: window.floating,
+            restore_rect: (window.x, window.y, window.width, window.height),
+        });
         0
     }
 
@@ -1386,13 +1351,8 @@ impl LayoutState {
     }
 
     fn restore_focused(&mut self) {
-        let focused = self.focused;
-        let saved = self
-            .cycle_memory
-            .take()
-            .filter(|mem| mem.window_id == focused);
-        if let Some(window) = find_mut(&mut self.root, focused) {
-            if let Some(rec) = saved {
+        if let Some(window) = find_mut(&mut self.root, self.focused) {
+            if let Some(rec) = window.cycle_memory.take() {
                 window.floating = rec.restore_floating;
                 window.x = rec.restore_rect.0;
                 window.y = rec.restore_rect.1;
@@ -1465,10 +1425,9 @@ impl LayoutState {
                     }
                 }
                 RoomLayoutKind::Columns => {
-                    let cols = n.clamp(1, 4) as f32;
-                    let col_w = (w / cols).round();
-                    let col_idx = (idx.min(3)) as f32;
-                    (col_idx * col_w, 0.0, col_w, h)
+                    let left = (w * idx as f32 / n as f32).round();
+                    let right = (w * (idx + 1) as f32 / n as f32).round();
+                    (left, 0.0, right - left, h)
                 }
                 RoomLayoutKind::Grid => {
                     let cols = ((n as f32).sqrt().ceil() as usize).max(1);
@@ -1712,7 +1671,6 @@ impl LayoutView {
     }
 }
 
-#[cfg(test)]
 fn compute_tiled_geometries(
     view: &LayoutView,
     x: f32,
@@ -1720,19 +1678,17 @@ fn compute_tiled_geometries(
     width: f32,
     height: f32,
     gap: f32,
-    out: &mut Vec<WindowGeometry>,
+    out: &mut Vec<LayoutWindowView>,
 ) {
     match view {
         LayoutView::Window(win) => {
-            out.push(WindowGeometry {
-                id: win.id,
-                title: win.title.clone(),
-                focused: win.focused,
+            out.push(LayoutWindowView {
                 floating: false,
                 x: x.round(),
                 y: y.round(),
                 width: width.round().max(60.0),
                 height: height.round().max(60.0),
+                ..win.clone()
             });
         }
         LayoutView::Container(container) => {
@@ -1837,6 +1793,7 @@ fn split_window(node: &mut Node, id: usize, axis: Axis, new_id: usize, title: St
                             title,
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 72. + new_id as f32 * 20.,
                             y: 72. + new_id as f32 * 20.,
                             width: 420.,
@@ -2064,6 +2021,19 @@ mod tests {
         assert_eq!(layout.summary(), "2 tiled 0 floating");
         assert_eq!(layout.axis(), "row");
         assert_eq!(layout.focused_title(), "Workspace");
+    }
+
+    #[test]
+    fn reset_should_keep_the_desktop_workarea_for_snapping() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1000.0, 600.0);
+        layout.apply(&LayoutAction::Reset);
+        layout.apply(&LayoutAction::SnapRightHalf);
+        let win = layout.focused_window().unwrap();
+        assert_eq!(
+            (win.x, win.y, win.width, win.height),
+            (500.0, 0.0, 500.0, 600.0)
+        );
     }
 
     #[test]
@@ -2520,6 +2490,25 @@ mod tests {
     }
 
     #[test]
+    fn niri_strip_should_render_pane_content_in_column_order_below_floats() {
+        let mut layout = LayoutState::demo();
+        layout.set_window_mode(&WindowMode::NiriStrip);
+        layout.set_window_floating(4, true);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::MoveColumnLeft);
+        layout.set_focused_window_content("Terminal", "pwd");
+
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(
+            panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+            [2, 1, 3, 4]
+        );
+        assert!(panes[0].focused && !panes[0].floating);
+        assert_eq!(panes[0].detail, "pwd");
+        assert_eq!(&panes[3..], layout.view().floating_windows());
+    }
+
+    #[test]
     fn niri_strip_should_cycle_column_widths_and_pan_viewport() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
@@ -2586,6 +2575,25 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_the_workarea_should_preserve_manual_panning_until_resize() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1000.0, 600.0);
+        layout.apply(&LayoutAction::MaximizeColumn);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+
+        layout.set_workarea(1000.0, 600.0);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!((panes[0].x, panes[0].width), (-342.0, 984.0));
+
+        layout.set_workarea(900.0, 500.0);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(
+            (panes[0].x, panes[0].width, panes[0].height),
+            (8.0, 884.0, 484.0)
+        );
+    }
+
+    #[test]
     fn viewport_bounds_and_visibility_should_use_configured_gap() {
         for gap in [0.0, 8.0, 24.0, 40.0] {
             let mut layout = LayoutState::new();
@@ -2640,6 +2648,68 @@ mod tests {
         let restored = layout.focused_window().unwrap();
         assert!(!restored.floating);
         assert_eq!(restored.width, 420.0);
+    }
+
+    #[test]
+    fn interleaved_snaps_should_cycle_and_restore_each_window_independently() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1200.0, 800.0);
+        layout.apply(&LayoutAction::ToggleFloat);
+        layout.apply(&LayoutAction::NudgeRight);
+        layout.apply(&LayoutAction::ExpandWindow);
+        let before = layout.windows();
+
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::Maximize);
+        layout.focus_window(1);
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        assert_eq!(layout.focused_window().unwrap().width, 400.0);
+        layout.apply(&LayoutAction::Restore);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::Restore);
+
+        for (win, original) in layout.windows().iter().zip(before) {
+            assert_eq!(
+                (win.floating, win.x, win.y, win.width, win.height),
+                (
+                    original.floating,
+                    original.x,
+                    original.y,
+                    original.width,
+                    original.height
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn restoring_an_unsnapped_window_should_not_discard_another_restore_point() {
+        let mut layout = LayoutState::new();
+        layout.apply(&LayoutAction::ToggleFloat);
+        layout.apply(&LayoutAction::SnapTopRight);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::Restore);
+        layout.focus_window(1);
+        layout.apply(&LayoutAction::Restore);
+        assert!(layout.focused_window().unwrap().floating);
+    }
+
+    #[test]
+    fn room_columns_should_share_the_entire_workarea_past_four_windows() {
+        let mut layout = LayoutState::demo();
+        layout.set_workarea(1003.0, 600.0);
+        layout.apply(&LayoutAction::SplitRow);
+        layout.apply(&LayoutAction::EnterRoomColumns);
+        let windows = layout.windows();
+        assert_eq!(windows.len(), 5);
+        let mut edge = 0.0;
+        for win in windows {
+            assert_eq!((win.x, win.y, win.height), (edge, 0.0, 600.0));
+            assert!((200.0..=201.0).contains(&win.width));
+            edge += win.width;
+        }
+        assert_eq!(edge, 1003.0);
     }
 
     #[test]

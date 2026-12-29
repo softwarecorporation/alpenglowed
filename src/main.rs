@@ -303,26 +303,26 @@ impl DesktopModel {
                 );
             }
             PluginAction::Desktop { action } => {
-                let resolved = action
-                    .resolve()
-                    .map(|command| command.display())
-                    .unwrap_or_else(|| "no command available".to_string());
+                // The compositor replies `ok` only for actions it really
+                // handles; everything else runs locally and reports its own
+                // outcome.
                 if session::dispatch(&session::SessionRequest::DesktopAction {
                     action: action.clone(),
                 })
                 .is_ok()
                 {
-                    self.set_last_action(action.title(), format!("session {resolved}"));
+                    self.set_last_action(action.title(), "handled by compositor");
                 } else {
-                    match de::run(&action) {
-                        de::RunResult::Spawned(command) => self.set_last_action(
-                            action.title(),
-                            format!("local {}", command.display()),
-                        ),
-                        de::RunResult::MissingCommand => {
-                            self.set_last_action(action.title(), "no command available")
+                    let under_compositor = std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some();
+                    let detail = match de::run(&action, under_compositor) {
+                        de::RunResult::Spawned(command) => format!("local {}", command.display()),
+                        de::RunResult::MissingCommand => "no command available".to_string(),
+                        de::RunResult::SpawnFailed(command, error) => {
+                            format!("{} failed: {error}", command.display())
                         }
-                    }
+                        de::RunResult::Unsupported(reason) => reason.to_string(),
+                    };
+                    self.set_last_action(action.title(), detail);
                 }
             }
             PluginAction::Launch { program } => {
@@ -735,63 +735,46 @@ impl DesktopWindow {
         }
     }
 
-    fn render_floating_window(
-        desktop: &Entity<DesktopModel>,
-        window: &LayoutWindowView,
-        _index: usize,
-    ) -> Div {
+    fn render_positioned_window(desktop: &Entity<DesktopModel>, window: &LayoutWindowView) -> Div {
         div()
             .absolute()
             .top(px(window.y))
             .left(px(window.x))
             .w(px(window.width))
             .h(px(window.height))
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(12.))
-                    .bg(rgb(SURFACE_2))
-                    .p(px(4.))
-                    .child(Self::render_window(desktop, window, None)),
-            )
-    }
-
-    fn render_floating_layer(desktop: &Entity<DesktopModel>, windows: &[LayoutWindowView]) -> Div {
-        let mut layer = div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .right(px(0.))
-            .bottom(px(0.));
-        for (index, window) in windows.iter().enumerate() {
-            layer = layer.child(Self::render_floating_window(desktop, window, index));
-        }
-        layer
+            .overflow_hidden()
+            .when(window.floating, |pane| {
+                pane.rounded(px(12.)).bg(rgb(SURFACE_2)).p(px(4.))
+            })
+            .child(Self::render_window(desktop, window, None))
     }
 
     fn render_workspace(
         desktop: &Entity<DesktopModel>,
-        layout: &LayoutView,
+        layout: &LayoutState,
         mode: &WindowMode,
-        cx: &App,
     ) -> Div {
+        let mut root = div().relative().size_full();
         if matches!(mode, WindowMode::Monocle) {
-            if let Some(window) = desktop.read(cx).layout.focused_window() {
-                return div()
-                    .size_full()
-                    .child(Self::render_window(desktop, &window, None));
+            if let Some(window) = layout.focused_window() {
+                return root.child(Self::render_window(desktop, &window, None));
             }
         }
-        let tiled = layout.tiled();
-        let floating = layout.floating_windows();
-        let mut root = div().size_full();
-        if let Some(tiled) = tiled {
-            root = root.child(Self::render_layout(desktop, &tiled));
-        }
-        if !floating.is_empty() {
-            root = root.child(Self::render_floating_layer(desktop, &floating));
-        }
-        root
+        let positioned = if matches!(mode, WindowMode::NiriStrip) {
+            root = root.overflow_hidden();
+            layout.compute_geometries(mode)
+        } else {
+            let view = layout.view();
+            if let Some(tiled) = view.tiled() {
+                root = root.child(Self::render_layout(desktop, &tiled));
+            }
+            view.floating_windows()
+        };
+        root.children(
+            positioned
+                .iter()
+                .map(|window| Self::render_positioned_window(desktop, window)),
+        )
     }
 
     fn render_status_bar(desktop: &DesktopModel) -> Div {
@@ -2553,23 +2536,29 @@ impl DesktopWindow {
 }
 
 impl Render for DesktopWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.desktop.update(cx, |desktop, _| {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const PAD: f32 = 24.;
+        let viewport = window.viewport_size();
+        let (status, top_inset) = self.desktop.update(cx, |desktop, _| {
+            let status = desktop.status_bar && !desktop.external_polybar;
+            let top_inset = if status {
+                72.
+            } else if desktop.external_polybar {
+                54.
+            } else {
+                PAD
+            };
+            desktop.layout.set_workarea(
+                f32::from(viewport.width) - 2. * PAD,
+                f32::from(viewport.height) - top_inset - PAD,
+            );
             desktop.notifications.poll();
             #[cfg(feature = "compositor")]
             desktop.poll_compositor();
+            (status, top_inset)
         });
         let desktop_entity = self.desktop.clone();
         let desktop = self.desktop.read(cx);
-        let layout = desktop.layout.view();
-        let status = desktop.status_bar && !desktop.external_polybar;
-        let top_inset = if status {
-            72.
-        } else if desktop.external_polybar {
-            54.
-        } else {
-            24.
-        };
 
         let mut root =
             div()
@@ -2840,8 +2829,8 @@ impl Render for DesktopWindow {
                         desktop.apply(PluginAction::ToggleTerminal, cx);
                     });
                 }))
-                .child(div().size_full().p(px(24.)).pt(px(top_inset)).child(
-                    Self::render_workspace(&self.desktop, &layout, &desktop.mode, cx),
+                .child(div().size_full().p(px(PAD)).pt(px(top_inset)).child(
+                    Self::render_workspace(&self.desktop, &desktop.layout, &desktop.mode),
                 ));
 
         if status {

@@ -57,7 +57,8 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
     let _global = output.create_global::<Alpenglowed>(&state.display_handle);
     output.change_current_state(
         Some(mode),
-        Some(Transform::Normal),
+        // The nested EGL framebuffer has its origin at the bottom left.
+        Some(Transform::Flipped180),
         Some(Scale::Integer(scale_i)),
         Some((0, 0).into()),
     );
@@ -95,7 +96,7 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
                     };
                     output.change_current_state(
                         Some(mode),
-                        Some(Transform::Normal),
+                        None,
                         Some(Scale::Integer(scale_i)),
                         None,
                     );
