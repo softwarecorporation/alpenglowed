@@ -1,4 +1,6 @@
+use smithay::reexports::rustix::process::geteuid;
 use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
@@ -17,8 +19,27 @@ pub fn bind_session(
             Err(e) => return Err(e),
         }
     }
-    let dir = runtime.join("alpenglowed");
-    std::fs::create_dir_all(&dir)?;
+    // The runtime fallback can be shared. Socket permissions alone cannot
+    // prevent another user from replacing its directory entry.
+    let uid = geteuid().as_raw();
+    let dir = if runtime == std::env::temp_dir() {
+        runtime.join(format!("alpenglowed-{uid}"))
+    } else {
+        runtime.join("alpenglowed")
+    };
+    match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            let meta = dir.symlink_metadata()?;
+            if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "session socket directory is not private",
+                ));
+            }
+        }
+        Err(e) => return Err(e),
+    }
     let pid = std::process::id();
     let mut path = dir.join(format!("session-{pid}.sock"));
     // A previous login may have left a socket with this PID behind.
@@ -104,6 +125,33 @@ mod tests {
         }
         std::fs::remove_dir(dir.join("alpenglowed")).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn session_directory_must_be_private_and_not_a_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!("alp-private-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("alpenglowed");
+        let (_, first) = bind_session(None, &root).unwrap();
+        assert_eq!(dir.metadata().unwrap().mode() & 0o777, 0o700);
+        let (_, second) = bind_session(None, &root).unwrap();
+        assert_ne!(first, second);
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert_eq!(
+            bind_session(None, &root).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let original = root.join("original");
+        std::fs::rename(&dir, &original).unwrap();
+        std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&original, &dir).unwrap();
+        assert_eq!(
+            bind_session(None, &root).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
