@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 
 use super::{
-    compute_niri_strip_rects, compute_window_rects, snap_rect, CompColumnWidth, CompLayoutAction,
-    CompNiriColumn, CompWindowMode, CompWindowRect, Rect,
+    compute_niri_strip_rects, compute_window_rects, snap_rect, Alpenglowed, CompColumnWidth,
+    CompLayoutAction, CompNiriColumn, CompWindowMode, CompWindowRect, Rect, ToplevelSurface,
 };
 
 const GAP: i32 = 8;
@@ -112,6 +112,14 @@ pub(super) enum WindowEffect {
     Relayout,
     Fullscreen(bool),
     Close,
+}
+
+impl Alpenglowed {
+    pub(crate) fn interrupt_snap_for_toplevel(&mut self, surface: &ToplevelSurface) {
+        let area = self.output_workarea();
+        self.layout
+            .interrupt_client_snap(&self.windows, area, |win| win.toplevel() == Some(surface));
+    }
 }
 
 pub(super) struct CompLayout {
@@ -286,6 +294,25 @@ impl CompLayout {
         true
     }
 
+    fn interrupt_client_snap<W>(
+        &mut self,
+        windows: &[(usize, W)],
+        area: Rect,
+        is_requester: impl Fn(&W) -> bool,
+    ) {
+        // A background toplevel can request fullscreen without taking focus.
+        if let Some((id, _)) = windows.iter().find(|(_, win)| is_requester(win)) {
+            self.interrupt_snap(*id, area);
+        }
+    }
+
+    fn interrupt_snap(&mut self, id: usize, area: Rect) {
+        if let Some(win) = self.floating.get_mut(&id).filter(|win| win.snap.is_some()) {
+            // The workarea may have changed since the snap stored its initial rectangle.
+            *win = Floating::manual(win.geometry(area));
+        }
+    }
+
     fn position(&mut self, id: usize, rect: Rect) {
         let win = self
             .floating
@@ -455,10 +482,7 @@ impl CompLayout {
         match action {
             CloseFocused => return WindowEffect::Close,
             ToggleFullscreen => {
-                if let Some(window) = self.floating.get_mut(&id) {
-                    window.rect = window.geometry(area);
-                    window.snap = None;
-                }
+                self.interrupt_snap(id, area);
                 return WindowEffect::Fullscreen(!fullscreen);
             }
             Restore if fullscreen => return WindowEffect::Fullscreen(false),
@@ -897,6 +921,33 @@ mod tests {
         }
         desk.apply(Restore);
         assert_eq!(desk.rect(10), before);
+    }
+
+    #[test]
+    fn background_client_fullscreen_preserves_geometry_and_leaves_the_focused_snap_alone() {
+        let mut desk = Desktop::new(CompWindowMode::Floating, &[10, 42]);
+        desk.apply(SnapRightHalf);
+        desk.apply(FocusNext);
+        desk.apply(NudgeRight);
+        let original = desk.rect(42);
+        desk.apply(SnapLeftHalf);
+        desk.apply(FocusPrevious);
+
+        // The workarea grew since the snap, then shrank while the client was fullscreen.
+        let clients = [(10, "focused"), (42, "requester")];
+        for area in [(20, 30, 1500, 1000), (0, 0, 600, 400)] {
+            desk.layout
+                .interrupt_client_snap(&clients, area, |&client| client == "requester");
+        }
+        desk.area = (0, 0, 1800, 1200);
+        assert_eq!(desk.rect(42), (20, 30, 750, 1000));
+        desk.apply(SnapRightHalf);
+        assert_eq!(desk.rect(10), (1200, 0, 600, 1200));
+        desk.apply(FocusNext);
+        desk.apply(SnapLeftHalf);
+        assert_eq!(desk.rect(42), (0, 0, 900, 1200));
+        desk.apply(Restore);
+        assert_eq!(desk.rect(42), original);
     }
 
     #[test]
