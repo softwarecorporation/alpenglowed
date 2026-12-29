@@ -16,7 +16,7 @@ use smithay::{
         keyboard::{keysyms, FilterResult, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
-    utils::SERIAL_COUNTER,
+    utils::{Clock, Logical, Monotonic, Point, SERIAL_COUNTER},
 };
 
 use crate::state::{Alpenglowed, CompIpcCommand, CompLayoutAction};
@@ -102,6 +102,34 @@ impl ShortcutState {
 }
 
 impl Alpenglowed {
+    fn pointer_motion(&mut self, location: Point<f64, Logical>, time: u32) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        let under = self.surface_under(location);
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    pub(crate) fn refresh_pointer_focus(&mut self) {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return;
+        };
+        // A drag keeps its original target until the last button is released.
+        if !pointer.is_grabbed() {
+            let time = Clock::<Monotonic>::new().now().as_millis();
+            self.pointer_motion(pointer.current_location(), time);
+        }
+    }
+
     #[cfg_attr(not(feature = "winit"), allow(dead_code))]
     pub fn process_input<I: InputBackend>(&mut self, event: InputEvent<I>) {
         match event {
@@ -143,45 +171,27 @@ impl Alpenglowed {
                     return;
                 };
                 let position = geometry.loc.to_f64() + event.position_transformed(geometry.size);
-                let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(position);
+                self.pointer_motion(position, event.time_msec());
+            }
+            InputEvent::PointerButton { event } => {
+                let button = event.button_code();
+                let state = event.state();
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
-                pointer.motion(
-                    self,
-                    under,
-                    &MotionEvent {
-                        location: position,
-                        serial,
-                        time: event.time_msec(),
-                    },
-                );
-                pointer.frame(self);
-            }
-            InputEvent::PointerButton { event } => {
-                let serial = SERIAL_COUNTER.next_serial();
-                let button = event.button_code();
-                let state = event.state();
-
+                // A client can commit new geometry after the layout's configure.
                 if state == ButtonState::Pressed {
-                    let Some(pointer) = self.seat.get_pointer() else {
-                        return;
-                    };
-                    let position = pointer.current_location();
-                    if let Some((surface, _)) = self.surface_under(position) {
+                    self.refresh_pointer_focus();
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                if state == ButtonState::Pressed {
+                    if let Some(surface) = pointer.current_focus() {
                         if self.can_focus_surface(&surface) {
                             if let Some(keyboard) = self.seat.get_keyboard() {
                                 keyboard.set_focus(self, Some(surface), serial);
                             }
                         }
                     }
-                }
-
-                let Some(pointer) = self.seat.get_pointer() else {
-                    return;
-                };
-                if state == ButtonState::Pressed {
                     self.last_press = pointer.current_focus().map(|surface| (serial, surface));
                 }
                 pointer.button(
@@ -194,6 +204,9 @@ impl Alpenglowed {
                     },
                 );
                 pointer.frame(self);
+                if state == ButtonState::Released {
+                    self.refresh_pointer_focus();
+                }
             }
             InputEvent::PointerAxis { event } => {
                 let mut frame = AxisFrame::new(event.time_msec()).source(AxisSource::Wheel);
