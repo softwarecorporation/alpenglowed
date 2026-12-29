@@ -14,12 +14,9 @@ use smithay::{
     },
     input::{pointer::Focus, Seat, SeatHandler, SeatState},
     output::Output,
-    reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::{
-            protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
-            Client,
-        },
+    reexports::wayland_server::{
+        protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
+        Client, Resource,
     },
     utils::Serial,
     wayland::{
@@ -80,6 +77,7 @@ impl CompositorHandler for Alpenglowed {
         let output = self.space.outputs().next().cloned();
         if let Some(output) = output {
             let mut initial_layer_configure = None;
+            let mut workarea_changed = false;
             {
                 let mut map = layer_map_for_output(&output);
                 let found_layer = map.layers().find(|l| l.wl_surface() == surface).cloned();
@@ -92,14 +90,18 @@ impl CompositorHandler for Alpenglowed {
                                 .map(|d| d.lock().unwrap().initial_configure_sent)
                                 .unwrap_or(true)
                         });
+                    let previous = map.non_exclusive_zone();
                     map.arrange();
+                    workarea_changed = map.non_exclusive_zone() != previous;
                     if !initial_sent {
                         initial_layer_configure = Some(layer.layer_surface().clone());
                     }
                 }
             }
-            if let Some(layer_surface) = initial_layer_configure {
+            if let Some(layer_surface) = &initial_layer_configure {
                 layer_surface.send_configure();
+            }
+            if initial_layer_configure.is_some() || workarea_changed {
                 self.relayout();
             }
         }
@@ -204,10 +206,13 @@ impl XdgShellHandler for Alpenglowed {
         surface.send_configure();
 
         let window = Window::new_wayland_window(surface);
-        let n = self.space.elements().count() as i32;
+        let n = self.windows.len() as i32;
         let loc = (40 + n * 32, 40 + n * 32);
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        self.windows.push((id, window.clone()));
         self.space.map_element(window, loc, true);
-        self.focused_index = self.space.elements().count().saturating_sub(1);
+        self.focused_index = id;
         self.relayout();
     }
 
@@ -215,6 +220,10 @@ impl XdgShellHandler for Alpenglowed {
         if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface)) {
             tracing::warn!("untracked popup: {err}");
         }
+        self.queue_redraw();
+    }
+
+    fn popup_destroyed(&mut self, _surface: PopupSurface) {
         self.queue_redraw();
     }
 
@@ -232,14 +241,27 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
-        let Some(seat) = Seat::<Self>::from_resource(&seat) else {
+        // Smithay checks popup nesting, but does not check who received the press.
+        // A submenu may reuse its parent's serial while that client retains focus.
+        let client = surface.wl_surface().id();
+        if Seat::<Self>::from_resource(&seat).as_ref() != Some(&self.seat)
+            || !self.last_press.as_ref().is_some_and(|(press, target)| {
+                *press == serial && target.is_alive() && target.id().same_client_as(&client)
+            })
+            || !self
+                .seat
+                .get_keyboard()
+                .and_then(|keyboard| keyboard.current_focus())
+                .is_some_and(|focus| focus.id().same_client_as(&client))
+        {
+            surface.send_popup_done();
             return;
-        };
+        }
         let popup = PopupKind::Xdg(surface);
         let Ok(root) = find_popup_root_surface(&popup) else {
             return;
         };
-        match self.popups.grab_popup(root, popup, &seat, serial) {
+        match self.popups.grab_popup(root, popup, &self.seat, serial) {
             Ok(grab) => {
                 if let Some(keyboard) = self.seat.get_keyboard() {
                     keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
@@ -254,26 +276,31 @@ impl XdgShellHandler for Alpenglowed {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.floating_surfaces.retain(|s| s != surface.wl_surface());
         let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
-            .cloned();
+            .windows
+            .iter()
+            .find(|(_, w)| w.toplevel() == Some(&surface))
+            .map(|(_, w)| w.clone());
         if let Some(window) = window {
             self.space.unmap_elem(&window);
-            self.relayout();
+            self.windows.retain(|(_, win)| win != &window);
+            self.fullscreen_restore.retain(|(win, _)| win != &window);
         }
+        self.relayout();
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        let (_, _, ww, wh) = self.output_workarea();
-        surface.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Fullscreen);
-            state.size = Some((ww, wh).into());
-        });
-        surface.send_configure();
-        self.queue_redraw();
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        self.set_fullscreen(
+            &surface,
+            true,
+            output.as_ref().and_then(Output::from_resource),
+        );
+        self.relayout();
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.set_fullscreen(&surface, false, None);
+        self.relayout();
     }
 }
 
@@ -293,7 +320,32 @@ impl SeatHandler for Alpenglowed {
     ) {
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        self.last_press = self.last_press.take().filter(|(_, target)| {
+            focused.is_some_and(|focus| target.id().same_client_as(&focus.id()))
+        });
+        let Some(surface) = focused else {
+            return;
+        };
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some((id, window)) = self
+            .windows
+            .iter()
+            .find(|(_, w)| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == &root)
+                    .unwrap_or(false)
+            })
+            .cloned()
+        {
+            self.focused_index = id;
+            self.space.raise_element(&window, true);
+            self.queue_redraw();
+        }
+    }
 }
 
 impl smithay::wayland::output::OutputHandler for Alpenglowed {}

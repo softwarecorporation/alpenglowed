@@ -13,6 +13,7 @@ pub enum WindowMode {
     Stack,
     Center,
     Grid,
+    NiriStrip,
 }
 
 impl WindowMode {
@@ -24,6 +25,7 @@ impl WindowMode {
             Self::Stack => "stack",
             Self::Center => "center",
             Self::Grid => "grid",
+            Self::NiriStrip => "niri",
         }
     }
 
@@ -35,6 +37,7 @@ impl WindowMode {
             Self::Stack,
             Self::Center,
             Self::Grid,
+            Self::NiriStrip,
         ]
     }
 
@@ -45,6 +48,9 @@ impl WindowMode {
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
+        if label == "niri_strip" {
+            return Some(Self::NiriStrip);
+        }
         Self::all()
             .iter()
             .copied()
