@@ -304,26 +304,30 @@ impl DesktopModel {
             }
             PluginAction::Desktop { action } => {
                 // The compositor replies `ok` only for actions it really
-                // handles; everything else runs locally and reports its own
-                // outcome.
-                if session::dispatch(&session::SessionRequest::DesktopAction {
+                // handles. Only retry locally if it did not handle the request.
+                let detail = match session::dispatch(&session::SessionRequest::DesktopAction {
                     action: action.clone(),
-                })
-                .is_ok()
-                {
-                    self.set_last_action(action.title(), "handled by compositor");
-                } else {
-                    let under_compositor = std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some();
-                    let detail = match de::run(&action, under_compositor) {
-                        de::RunResult::Spawned(command) => format!("local {}", command.display()),
-                        de::RunResult::MissingCommand => "no command available".to_string(),
-                        de::RunResult::SpawnFailed(command, error) => {
-                            format!("{} failed: {error}", command.display())
+                }) {
+                    Ok(()) => "handled by compositor".to_string(),
+                    Err(session::DispatchError::Unconfirmed(reason)) => {
+                        format!("action not confirmed: {reason}")
+                    }
+                    Err(session::DispatchError::NotHandled(_)) => {
+                        let under_compositor =
+                            std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some();
+                        match de::run(&action, under_compositor) {
+                            de::RunResult::Spawned(command) => {
+                                format!("local {}", command.display())
+                            }
+                            de::RunResult::MissingCommand => "no command available".to_string(),
+                            de::RunResult::SpawnFailed(command, error) => {
+                                format!("{} failed: {error}", command.display())
+                            }
+                            de::RunResult::Unsupported(reason) => reason.to_string(),
                         }
-                        de::RunResult::Unsupported(reason) => reason.to_string(),
-                    };
-                    self.set_last_action(action.title(), detail);
-                }
+                    }
+                };
+                self.set_last_action(action.title(), detail);
             }
             PluginAction::Launch { program } => {
                 self.set_last_action(program.clone(), "app launch");
@@ -403,7 +407,7 @@ impl DesktopModel {
                 }
                 compositor::CompositorEvent::Closed { id } => {
                     if let Some(window_id) = self.compositor_surfaces.remove(&id) {
-                        self.layout.set_window_floating(window_id, true);
+                        self.layout.remove_window_by_id(window_id);
                         self.last_action = format!("Compositor: surface {id} closed");
                     }
                 }
