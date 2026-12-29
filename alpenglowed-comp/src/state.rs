@@ -6,6 +6,7 @@
 //! infecting every `impl` with anvil's `<BackendData: Backend>`.
 
 use std::{
+    cell::Cell,
     io::Write,
     os::unix::net::UnixListener,
     path::PathBuf,
@@ -173,8 +174,6 @@ pub enum CompLayoutAction {
     Restore,
     ReasonableSize,
     ToggleFullscreen,
-    NextDisplay,
-    PreviousDisplay,
     FocusColumnLeft,
     FocusColumnRight,
     MoveColumnLeft,
@@ -197,14 +196,7 @@ impl CompLayoutAction {
         use CompLayoutAction::*;
         matches!(
             self,
-            FocusNext
-                | FocusPrevious
-                | FocusFirst
-                | FocusLast
-                | FocusColumnLeft
-                | FocusColumnRight
-                | NextDisplay
-                | PreviousDisplay
+            FocusNext | FocusPrevious | FocusFirst | FocusLast | FocusColumnLeft | FocusColumnRight
         )
     }
 
@@ -225,8 +217,8 @@ impl CompLayoutAction {
             "nudge_down" => Some(Self::NudgeDown),
             "expand_window" => Some(Self::ExpandWindow),
             "contract_window" => Some(Self::ContractWindow),
-            "focus_next" => Some(Self::FocusNext),
-            "focus_previous" => Some(Self::FocusPrevious),
+            "focus_next" | "next_display" => Some(Self::FocusNext),
+            "focus_previous" | "previous_display" | "prev_display" => Some(Self::FocusPrevious),
             "focus_first" => Some(Self::FocusFirst),
             "focus_last" => Some(Self::FocusLast),
             "close_focused" => Some(Self::CloseFocused),
@@ -257,8 +249,6 @@ impl CompLayoutAction {
             "restore" => Some(Self::Restore),
             "reasonable_size" => Some(Self::ReasonableSize),
             "toggle_fullscreen" => Some(Self::ToggleFullscreen),
-            "next_display" => Some(Self::NextDisplay),
-            "previous_display" => Some(Self::PreviousDisplay),
             "focus_column_left" | "column_left" => Some(Self::FocusColumnLeft),
             "focus_column_right" | "column_right" => Some(Self::FocusColumnRight),
             "move_column_left" => Some(Self::MoveColumnLeft),
@@ -356,9 +346,10 @@ pub fn compute_niri_strip_rects(
 ) -> (Vec<CompWindowRect>, i32) {
     let (wx, wy, ww, wh) = workarea;
     let inner_x = wx + gap;
-    let inner_y = wy + gap;
+    let inset_y = gap.min((wh - 1).max(0) / 2);
+    let inner_y = wy + inset_y;
     let inner_w = (ww - gap * 2).max(120);
-    let inner_h = (wh - gap * 2).max(90);
+    let inner_h = (wh - inset_y * 2).max(1);
 
     let mut cursor_x = 0i32;
     let mut focused_span = None;
@@ -388,14 +379,14 @@ pub fn compute_niri_strip_rects(
         }
         let screen_x = inner_x + col_x - viewport_x;
         let k = col.window_indices.len() as i32;
-        let cell_h = ((inner_h - gap * (k - 1).max(0)) / k).max(60);
+        // Collapse gaps first, then share the remaining pixels across all rows.
+        let row_gap = ((inner_h - 60 * k) / (k - 1).max(1)).clamp(0, gap);
+        let content_h = inner_h - row_gap * (k - 1);
+        let edge = |i| (content_h as f64 * i as f64 / k as f64).round() as i32;
         for (row_idx, &win_idx) in col.window_indices.iter().enumerate() {
-            let ry = inner_y + (row_idx as i32) * (cell_h + gap);
-            let rh = if (row_idx as i32) + 1 == k {
-                (inner_y + inner_h - ry).max(60)
-            } else {
-                cell_h
-            };
+            let top = edge(row_idx).min(content_h - 1);
+            let ry = inner_y + top + row_idx as i32 * row_gap;
+            let rh = (edge(row_idx + 1) - top).max(1);
             out.push((win_idx, (screen_x, ry, col_w, rh)));
         }
     }
@@ -574,6 +565,31 @@ fn hit_test_stack<T>(
 pub(crate) fn surface_mapped(surface: &WlSurface) -> bool {
     surface.alive()
         && with_renderer_surface_state(surface, |state| state.buffer().is_some()) == Some(true)
+}
+
+#[derive(Default)]
+pub(crate) struct ToplevelMapping {
+    // None until the first buffer: initial configures need a slot, but a
+    // previously mapped window must give its slot up until it maps again.
+    mapped: Cell<Option<bool>>,
+}
+
+impl ToplevelMapping {
+    pub(crate) fn for_window(window: &Window) -> &Self {
+        window.user_data().get_or_insert(Self::default)
+    }
+
+    pub(crate) fn commit(&self, mapped: bool) -> bool {
+        if self.mapped.get().unwrap_or(false) == mapped {
+            return false;
+        }
+        self.mapped.set(Some(mapped));
+        true
+    }
+
+    fn participates(&self) -> bool {
+        self.mapped.get() != Some(false)
+    }
 }
 
 fn mapped_window(window: &Window) -> Option<&WlSurface> {
@@ -828,9 +844,14 @@ impl Alpenglowed {
         Some((loc.x, loc.y, size.w, size.h))
     }
 
-    fn active_window_ids(&self) -> Vec<usize> {
+    fn layout_windows(&self) -> impl Iterator<Item = &(usize, Window)> {
         self.windows
             .iter()
+            .filter(|(_, win)| ToplevelMapping::for_window(win).participates())
+    }
+
+    fn active_window_ids(&self) -> Vec<usize> {
+        self.layout_windows()
             .filter(|(_, win)| {
                 !win.toplevel().is_some_and(|surface| {
                     surface
@@ -846,6 +867,7 @@ impl Alpenglowed {
     }
 
     pub(crate) fn relayout_with_focus(&mut self, request: Option<usize>) {
+        // Unmapped roles keep their column membership and floating geometry.
         let live: Vec<_> = self.windows.iter().map(|(id, _)| *id).collect();
         self.layout.sync_windows(&live);
         if let Some(id) = request {
@@ -857,8 +879,7 @@ impl Alpenglowed {
 
         let active = self.active_window_ids();
         let fullscreen: Vec<_> = self
-            .windows
-            .iter()
+            .layout_windows()
             .filter(|(id, _)| !active.contains(id))
             .filter_map(|(_, win)| win.toplevel().cloned())
             .collect();
@@ -897,14 +918,13 @@ impl Alpenglowed {
         }
 
         // Mapping changes stacking order, independently of who owns the keyboard.
-        if let Some((_, win)) = self
-            .windows
-            .iter()
-            .find(|(id, _)| *id == self.focused_index)
-        {
+        if let Some((_, win)) = self.windows.iter().find(|(id, win)| {
+            *id == self.focused_index && ToplevelMapping::for_window(win).participates()
+        }) {
             self.space.raise_element(win, true);
         }
         self.sync_keyboard_focus(request.is_some());
+        self.refresh_pointer_focus();
         self.queue_redraw();
     }
 
@@ -968,8 +988,7 @@ impl Alpenglowed {
 
     pub fn apply_layout_action(&mut self, action: CompLayoutAction) {
         let focused = self
-            .windows
-            .iter()
+            .layout_windows()
             .find(|(id, _)| *id == self.focused_index)
             .map(|(_, win)| win.clone());
         let current = focused.as_ref().and_then(|win| {
@@ -1204,6 +1223,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn toplevel_keeps_its_initial_slot_but_releases_it_between_mappings() {
+        let tile = ToplevelMapping::default();
+        let mut layout = CompLayout::new(CompWindowMode::Tiling);
+        let area = (0, 0, 1200, 900);
+        layout.sync_windows(&[10, 42]);
+        let single = layout.rectangles(area, &[10], 10);
+        let mut tiles = || {
+            let active: &[usize] = if tile.participates() {
+                &[10, 42]
+            } else {
+                &[10]
+            };
+            layout.rectangles(area, active, 10)
+        };
+
+        let initial = tiles();
+        assert_eq!(initial.len(), 2);
+        assert!(!tile.commit(false));
+        assert_eq!(tiles(), initial);
+        assert!(tile.commit(true));
+        assert!(!tile.commit(true));
+        assert_eq!(tiles(), initial);
+
+        // The unfocused window (42) detaches, then repeats its configure handshake.
+        assert!(tile.commit(false));
+        assert_eq!(tiles(), single);
+        assert!(!tile.commit(false));
+        assert_eq!(tiles(), single);
+        assert!(tile.commit(true));
+        assert_eq!(tiles(), initial);
+    }
+
+    #[test]
     fn pointer_falls_through_windows_to_bottom_then_background() {
         let hit = |inputs: &[&'static str]| {
             let accepts = |name| inputs.contains(&name).then_some(name);
@@ -1333,6 +1385,14 @@ mod tests {
             Some(CompIpcCommand::Layout(CompLayoutAction::SnapLeftHalf))
         );
         assert_eq!(
+            parse_ipc_json(r#"{"kind":"layout","action":"next_display"}"#),
+            Some(CompIpcCommand::Layout(CompLayoutAction::FocusNext))
+        );
+        assert_eq!(
+            parse_ipc_json(r#"{"kind":"layout","action":"previous_display"}"#),
+            Some(CompIpcCommand::Layout(CompLayoutAction::FocusPrevious))
+        );
+        assert_eq!(
             parse_ipc_json(r#"{"type":"layout","action":"cycle_column_width"}"#),
             Some(CompIpcCommand::Layout(CompLayoutAction::CycleColumnWidth))
         );
@@ -1404,6 +1464,24 @@ mod tests {
         // First two windows are stacked vertically in column 0
         assert_eq!(rects[0].1 .3, 400);
         assert_eq!(rects[1].1 .1, 400);
+    }
+
+    #[test]
+    fn niri_bottom_row_stays_visible_in_a_deep_column() {
+        let columns = [CompNiriColumn {
+            width: CompColumnWidth::OneHalf,
+            window_indices: (0..10).collect(),
+        }];
+        for (h, gap) in [(600, 0), (652, 4), (800, 8)] {
+            let (rects, _) = compute_niri_strip_rects((0, 20, 1000, h), &columns, Some(9), 0, 8);
+            let mut top = 28;
+            for (_, (_, y, _, height)) in rects {
+                assert_eq!(y, top);
+                assert!(height > 0);
+                top += height + gap;
+            }
+            assert_eq!(top - gap, 20 + h - 8);
+        }
     }
 
     #[test]
