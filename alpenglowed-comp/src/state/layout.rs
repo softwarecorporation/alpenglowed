@@ -454,7 +454,13 @@ impl CompLayout {
         }
         match action {
             CloseFocused => return WindowEffect::Close,
-            ToggleFullscreen => return WindowEffect::Fullscreen(!fullscreen),
+            ToggleFullscreen => {
+                if let Some(window) = self.floating.get_mut(&id) {
+                    window.rect = window.geometry(area);
+                    window.snap = None;
+                }
+                return WindowEffect::Fullscreen(!fullscreen);
+            }
             Restore if fullscreen => return WindowEffect::Fullscreen(false),
             Restore => {
                 self.floating.remove(&id);
@@ -864,6 +870,33 @@ mod tests {
         desk.apply(Maximize);
         desk.apply(Restore);
         assert_eq!(desk.rect(99), previous);
+    }
+
+    #[test]
+    fn fullscreen_restarts_half_snaps_without_losing_the_original_rectangle() {
+        let mut desk = Desktop::new(CompWindowMode::Floating, &[10, 42]);
+        let before = desk.rect(10);
+        desk.apply(SnapLeftHalf);
+        let half = desk.rect(10);
+        for (action, active, enabled) in [
+            (ToggleFullscreen, &[10, 42][..], true),
+            (SnapLeftHalf, &[42][..], false),
+        ] {
+            assert_eq!(
+                desk.layout.apply(
+                    action,
+                    desk.area,
+                    &mut desk.windows,
+                    active,
+                    &mut desk.focus,
+                    Some(half),
+                ),
+                WindowEffect::Fullscreen(enabled)
+            );
+            assert_eq!(desk.rect(10), half);
+        }
+        desk.apply(Restore);
+        assert_eq!(desk.rect(10), before);
     }
 
     #[test]
