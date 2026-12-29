@@ -6,6 +6,7 @@
 //! infecting every `impl` with anvil's `<BackendData: Backend>`.
 
 use std::{
+    cell::Cell,
     io::Write,
     os::unix::net::UnixListener,
     path::PathBuf,
@@ -576,6 +577,31 @@ pub(crate) fn surface_mapped(surface: &WlSurface) -> bool {
         && with_renderer_surface_state(surface, |state| state.buffer().is_some()) == Some(true)
 }
 
+#[derive(Default)]
+pub(crate) struct ToplevelMapping {
+    // None until the first buffer: initial configures need a slot, but a
+    // previously mapped window must give its slot up until it maps again.
+    mapped: Cell<Option<bool>>,
+}
+
+impl ToplevelMapping {
+    pub(crate) fn for_window(window: &Window) -> &Self {
+        window.user_data().get_or_insert(Self::default)
+    }
+
+    pub(crate) fn commit(&self, mapped: bool) -> bool {
+        if self.mapped.get().unwrap_or(false) == mapped {
+            return false;
+        }
+        self.mapped.set(Some(mapped));
+        true
+    }
+
+    fn participates(&self) -> bool {
+        self.mapped.get() != Some(false)
+    }
+}
+
 fn mapped_window(window: &Window) -> Option<&WlSurface> {
     let root = window.toplevel()?.wl_surface();
     (window.alive() && surface_mapped(root)).then_some(root)
@@ -828,9 +854,14 @@ impl Alpenglowed {
         Some((loc.x, loc.y, size.w, size.h))
     }
 
-    fn active_window_ids(&self) -> Vec<usize> {
+    fn layout_windows(&self) -> impl Iterator<Item = &(usize, Window)> {
         self.windows
             .iter()
+            .filter(|(_, win)| ToplevelMapping::for_window(win).participates())
+    }
+
+    fn active_window_ids(&self) -> Vec<usize> {
+        self.layout_windows()
             .filter(|(_, win)| {
                 !win.toplevel().is_some_and(|surface| {
                     surface
@@ -846,6 +877,7 @@ impl Alpenglowed {
     }
 
     pub(crate) fn relayout_with_focus(&mut self, request: Option<usize>) {
+        // Unmapped roles keep their column membership and floating geometry.
         let live: Vec<_> = self.windows.iter().map(|(id, _)| *id).collect();
         self.layout.sync_windows(&live);
         if let Some(id) = request {
@@ -857,8 +889,7 @@ impl Alpenglowed {
 
         let active = self.active_window_ids();
         let fullscreen: Vec<_> = self
-            .windows
-            .iter()
+            .layout_windows()
             .filter(|(id, _)| !active.contains(id))
             .filter_map(|(_, win)| win.toplevel().cloned())
             .collect();
@@ -897,14 +928,13 @@ impl Alpenglowed {
         }
 
         // Mapping changes stacking order, independently of who owns the keyboard.
-        if let Some((_, win)) = self
-            .windows
-            .iter()
-            .find(|(id, _)| *id == self.focused_index)
-        {
+        if let Some((_, win)) = self.windows.iter().find(|(id, win)| {
+            *id == self.focused_index && ToplevelMapping::for_window(win).participates()
+        }) {
             self.space.raise_element(win, true);
         }
         self.sync_keyboard_focus(request.is_some());
+        self.refresh_pointer_focus();
         self.queue_redraw();
     }
 
@@ -968,8 +998,7 @@ impl Alpenglowed {
 
     pub fn apply_layout_action(&mut self, action: CompLayoutAction) {
         let focused = self
-            .windows
-            .iter()
+            .layout_windows()
             .find(|(id, _)| *id == self.focused_index)
             .map(|(_, win)| win.clone());
         let current = focused.as_ref().and_then(|win| {
@@ -1202,6 +1231,39 @@ impl ClientData for ClientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toplevel_keeps_its_initial_slot_but_releases_it_between_mappings() {
+        let tile = ToplevelMapping::default();
+        let mut layout = CompLayout::new(CompWindowMode::Tiling);
+        let area = (0, 0, 1200, 900);
+        layout.sync_windows(&[10, 42]);
+        let single = layout.rectangles(area, &[10], 10);
+        let mut tiles = || {
+            let active: &[usize] = if tile.participates() {
+                &[10, 42]
+            } else {
+                &[10]
+            };
+            layout.rectangles(area, active, 10)
+        };
+
+        let initial = tiles();
+        assert_eq!(initial.len(), 2);
+        assert!(!tile.commit(false));
+        assert_eq!(tiles(), initial);
+        assert!(tile.commit(true));
+        assert!(!tile.commit(true));
+        assert_eq!(tiles(), initial);
+
+        // The unfocused window (42) detaches, then repeats its configure handshake.
+        assert!(tile.commit(false));
+        assert_eq!(tiles(), single);
+        assert!(!tile.commit(false));
+        assert_eq!(tiles(), single);
+        assert!(tile.commit(true));
+        assert_eq!(tiles(), initial);
+    }
 
     #[test]
     fn pointer_falls_through_windows_to_bottom_then_background() {

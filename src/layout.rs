@@ -428,8 +428,7 @@ impl RoomLayoutKind {
 
 #[derive(Debug, Clone)]
 struct WindowCycleRecord {
-    last_action: LayoutAction,
-    step: usize,
+    half_snap: Option<(LayoutAction, usize)>,
     restore_floating: bool,
     restore_rect: (f32, f32, f32, f32),
 }
@@ -514,6 +513,36 @@ struct WindowNode {
     y: f32,
     width: f32,
     height: f32,
+}
+
+impl WindowNode {
+    // Manual edits interrupt cycling but keep the placement from before the first snap.
+    fn interrupt_snap_cycle(&mut self) {
+        if let Some(memory) = &mut self.cycle_memory {
+            memory.half_snap = None;
+        }
+    }
+
+    fn set_floating(&mut self, floating: bool) {
+        if self.floating != floating {
+            self.interrupt_snap_cycle();
+            self.floating = floating;
+        }
+    }
+
+    fn set_position(&mut self, x: f32, y: f32) {
+        if (self.x, self.y) != (x, y) {
+            self.interrupt_snap_cycle();
+            (self.x, self.y) = (x, y);
+        }
+    }
+
+    fn set_size(&mut self, width: f32, height: f32) {
+        if (self.width, self.height) != (width, height) {
+            self.interrupt_snap_cycle();
+            (self.width, self.height) = (width, height);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -726,6 +755,8 @@ impl LayoutState {
             LayoutAction::FlipAxis => flip_axes(&mut self.root),
             LayoutAction::Reset => {
                 *self = Self {
+                    // A surface from before Reset may still send a close event.
+                    next_id: self.next_id,
                     workarea_width: self.workarea_width,
                     workarea_height: self.workarea_height,
                     gap: self.gap,
@@ -987,7 +1018,7 @@ impl LayoutState {
 
     pub fn set_window_floating(&mut self, id: usize, floating: bool) {
         if let Some(window) = find_mut(&mut self.root, id) {
-            window.floating = floating;
+            window.set_floating(floating);
         }
         self.sync_niri_columns();
         self.ensure_focused_column_visible(self.gap);
@@ -1254,36 +1285,30 @@ impl LayoutState {
 
     fn center_focused(&mut self) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
-            window.floating = true;
-            window.x = 480.;
-            window.y = 240.;
+            window.set_floating(true);
+            window.set_position(480., 240.);
         }
     }
 
-    fn capture_restore_point(&mut self, action: LayoutAction) -> usize {
+    fn capture_restore_point(&mut self, half_snap: Option<LayoutAction>) -> usize {
         let Some(window) = find_mut(&mut self.root, self.focused) else {
             return 0;
         };
-        if let Some(mem) = &mut window.cycle_memory {
-            if mem.last_action == action {
-                mem.step = (mem.step + 1) % 3;
-            } else {
-                mem.last_action = action;
-                mem.step = 0;
-            }
-            return mem.step;
-        }
-        window.cycle_memory = Some(WindowCycleRecord {
-            last_action: action,
-            step: 0,
+        let memory = window.cycle_memory.get_or_insert(WindowCycleRecord {
+            half_snap: None,
             restore_floating: window.floating,
             restore_rect: (window.x, window.y, window.width, window.height),
         });
-        0
+        let step = match (&memory.half_snap, &half_snap) {
+            (Some((last, step)), Some(action)) if last == action => (step + 1) % 3,
+            _ => 0,
+        };
+        memory.half_snap = half_snap.map(|action| (action, step));
+        step
     }
 
     fn snap_half_with_cycle(&mut self, action: LayoutAction, edge: &str) {
-        let step = self.capture_restore_point(action);
+        let step = self.capture_restore_point(Some(action));
         let frac = match step {
             0 => 0.5,
             1 => 1.0 / 3.0,
@@ -1305,7 +1330,7 @@ impl LayoutState {
     }
 
     fn snap_focused_fraction(&mut self, fx: f32, fy: f32, fw: f32, fh: f32, label: &str) {
-        let _ = self.capture_restore_point(LayoutAction::Maximize);
+        self.capture_restore_point(None);
         self.snap_focused_raw(fx, fy, fw, fh, label);
     }
 
@@ -1314,10 +1339,10 @@ impl LayoutState {
         let h = self.workarea_height.max(240.0);
         if let Some(window) = find_mut(&mut self.root, self.focused) {
             window.floating = true;
-            window.x = (w * fx).round();
-            window.y = (h * fy).round();
-            window.width = (w * fw).round().max(180.0);
-            window.height = (h * fh).round().max(140.0);
+            window.width = (w * fw).round().clamp(180.0, w);
+            window.height = (h * fh).round().clamp(140.0, h);
+            window.x = (w * fx).round().clamp(0.0, w - window.width);
+            window.y = (h * fy).round().clamp(0.0, h - window.height);
             window.detail = format!("Snapped: {label}");
         }
     }
@@ -1383,17 +1408,14 @@ impl LayoutState {
                     }
                 }
                 RoomLayoutKind::Stack => {
+                    let main_w = (w * 0.60).round().min(w - 200.0);
                     if n == 1 {
                         (0.0, 0.0, w, h)
                     } else if idx == 0 {
-                        let main_w = (w * 0.60).round();
                         (0.0, 0.0, main_w, h)
                     } else {
-                        let main_w = (w * 0.60).round();
-                        let side_w = (w - main_w).max(200.0);
-                        let peek = ((idx - 1) as f32) * 32.0;
-                        let sh = (h - peek).max(180.0);
-                        (main_w, peek, side_w, sh)
+                        let peek = ((idx - 1) as f32 * 32.0).min(h - 180.0);
+                        (main_w, peek, w - main_w, h - peek)
                     }
                 }
                 RoomLayoutKind::Columns => {
@@ -1412,11 +1434,9 @@ impl LayoutState {
                 }
             };
             if let Some(win) = find_mut(&mut self.root, win_id) {
-                win.floating = true;
-                win.x = rx;
-                win.y = ry;
-                win.width = rw;
-                win.height = rh;
+                win.set_floating(true);
+                win.set_position(rx, ry);
+                win.set_size(rw, rh);
                 win.detail = format!("Room: {}", kind.label());
             }
         }
@@ -1428,11 +1448,12 @@ impl LayoutState {
         let target_w = (w * 0.65).round().clamp(420.0, 1120.0);
         let target_h = (h * 0.70).round().clamp(280.0, 760.0);
         if let Some(window) = find_mut(&mut self.root, self.focused) {
-            window.floating = true;
-            window.width = target_w;
-            window.height = target_h;
-            window.x = ((w - target_w) * 0.5).round().max(16.0);
-            window.y = ((h - target_h) * 0.5).round().max(16.0);
+            window.set_floating(true);
+            window.set_size(target_w, target_h);
+            window.set_position(
+                ((w - target_w) * 0.5).round().max(16.0),
+                ((h - target_h) * 0.5).round().max(16.0),
+            );
             window.detail = "Reasonable Size".to_string();
         }
     }
@@ -1445,18 +1466,14 @@ impl LayoutState {
                 && (window.width - w).abs() < 2.0
                 && (window.height - h).abs() < 2.0;
             if is_full {
-                window.floating = false;
-                window.x = 72.;
-                window.y = 72.;
-                window.width = 420.;
-                window.height = 280.;
+                window.set_floating(false);
+                window.set_position(72., 72.);
+                window.set_size(420., 280.);
                 window.detail = "Exited Fullscreen".to_string();
             } else {
-                window.floating = true;
-                window.x = 0.;
-                window.y = 0.;
-                window.width = w;
-                window.height = h;
+                window.set_floating(true);
+                window.set_position(0., 0.);
+                window.set_size(w, h);
                 window.detail = "Fullscreen".to_string();
             }
         }
@@ -1467,8 +1484,10 @@ impl LayoutState {
         let h = self.workarea_height.max(240.0);
         if let Some(window) = find_mut(&mut self.root, self.focused) {
             if window.floating {
-                window.x = ((w - window.width) * 0.5).round().max(16.0);
-                window.y = ((h - window.height) * 0.5).round().max(16.0);
+                window.set_position(
+                    ((w - window.width) * 0.5).round().max(16.0),
+                    ((h - window.height) * 0.5).round().max(16.0),
+                );
             }
             window.detail = format!("Moved to {display_label}");
         }
@@ -1477,8 +1496,10 @@ impl LayoutState {
     fn move_focused(&mut self, dx: i32, dy: i32) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
             if window.floating {
-                window.x = (window.x + dx as f32 * 48.).max(16.);
-                window.y = (window.y + dy as f32 * 48.).max(16.);
+                window.set_position(
+                    (window.x + dx as f32 * 48.).max(16.),
+                    (window.y + dy as f32 * 48.).max(16.),
+                );
             } else {
                 swap_focused(&mut self.root, self.focused, dx, dy);
             }
@@ -1492,15 +1513,14 @@ impl LayoutState {
 
     fn toggle_float(&mut self) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
-            window.floating = !window.floating;
+            window.set_floating(!window.floating);
         }
     }
 
     fn nudge_focused(&mut self, dx: f32, dy: f32) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
             if window.floating {
-                window.x = (window.x + dx).max(16.);
-                window.y = (window.y + dy).max(16.);
+                window.set_position((window.x + dx).max(16.), (window.y + dy).max(16.));
             }
         }
     }
@@ -1508,8 +1528,10 @@ impl LayoutState {
     fn resize_floating_focused(&mut self, dw: f32, dh: f32) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
             if window.floating {
-                window.width = (window.width + dw).max(240.);
-                window.height = (window.height + dh).max(180.);
+                window.set_size(
+                    (window.width + dw).max(240.),
+                    (window.height + dh).max(180.),
+                );
             }
         }
     }
@@ -1818,7 +1840,7 @@ fn collapse(node: &mut Node) {
 
 fn set_floating(node: &mut Node, floating: bool) {
     match node {
-        Node::Window(window) => window.floating = floating,
+        Node::Window(window) => window.set_floating(floating),
         Node::Container(container) => {
             for child in &mut container.children {
                 set_floating(&mut child.node, floating);
@@ -1835,8 +1857,8 @@ fn stack_offset(node: &mut Node) {
 fn stack_offset_recursive(node: &mut Node, index: &mut u32) {
     match node {
         Node::Window(window) => {
-            window.x = 120. + *index as f32 * 32.;
-            window.y = 80. + *index as f32 * 32.;
+            let offset = *index as f32 * 32.;
+            window.set_position(120. + offset, 80. + offset);
             *index += 1;
         }
         Node::Container(container) => {
@@ -1849,10 +1871,7 @@ fn stack_offset_recursive(node: &mut Node, index: &mut u32) {
 
 fn center_all(node: &mut Node) {
     match node {
-        Node::Window(window) => {
-            window.x = 480.;
-            window.y = 240.;
-        }
+        Node::Window(window) => window.set_position(480., 240.),
         Node::Container(container) => {
             for child in &mut container.children {
                 center_all(&mut child.node);
@@ -1993,6 +2012,20 @@ mod tests {
         assert_eq!(layout.summary(), "2 tiled 0 floating");
         assert_eq!(layout.axis(), "row");
         assert_eq!(layout.focused_title(), "Workspace");
+    }
+
+    #[test]
+    fn reset_should_not_let_a_stale_surface_close_remove_a_new_pane() {
+        let mut layout = LayoutState::new();
+        let old = layout.split_next("Surface A".to_string());
+        layout.apply(&LayoutAction::Reset);
+        let new = layout.split_next("Surface B".to_string());
+
+        assert_ne!(old, new);
+        assert!(!layout.remove_window_by_id(old));
+        assert_eq!(layout.focused_id(), new);
+        assert_eq!(layout.focused_title(), "Surface B");
+        assert!(layout.remove_window_by_id(new));
     }
 
     #[test]
@@ -2355,6 +2388,31 @@ mod tests {
             );
         }
         assert_eq!(LayoutAction::from_label("not-a-layout-action"), None);
+    }
+
+    #[test]
+    fn minimum_sized_snaps_should_stay_inside_the_strip_workarea() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(400.0, 240.0);
+        for (action, expected) in [
+            (LayoutAction::SnapLastThird, (220.0, 0.0, 180.0, 240.0)),
+            (LayoutAction::SnapBottomRight, (200.0, 100.0, 200.0, 140.0)),
+            (LayoutAction::SnapBottomHalf, (0.0, 100.0, 400.0, 140.0)),
+            (LayoutAction::SnapRightHalf, (200.0, 0.0, 200.0, 240.0)),
+            (LayoutAction::SnapRightHalf, (220.0, 0.0, 180.0, 240.0)),
+        ] {
+            layout.apply(&action);
+            let win = layout
+                .compute_geometries(&WindowMode::NiriStrip)
+                .into_iter()
+                .find(|win| win.focused && win.floating)
+                .unwrap();
+            assert_eq!(
+                (win.x, win.y, win.width, win.height),
+                expected,
+                "{action:?}"
+            );
+        }
     }
 
     #[test]
@@ -2723,6 +2781,71 @@ mod tests {
     }
 
     #[test]
+    fn manual_edits_should_restart_half_snaps_without_replacing_the_restore_point() {
+        for edit in [
+            LayoutAction::MoveRight,
+            LayoutAction::NudgeDown,
+            LayoutAction::ExpandWindow,
+            LayoutAction::ContractWindow,
+            LayoutAction::ToggleFloat,
+            LayoutAction::CenterFocused,
+            LayoutAction::ReasonableSize,
+            LayoutAction::ToggleFullscreen,
+            LayoutAction::NextDisplay,
+            LayoutAction::EnterRoomStack,
+        ] {
+            let mut layout = LayoutState::new();
+            layout.set_workarea(1200.0, 800.0);
+            layout.apply(&LayoutAction::ToggleFloat);
+            layout.apply(&LayoutAction::NudgeRight);
+            layout.apply(&LayoutAction::ExpandWindow);
+            let before = layout.focused_window().unwrap();
+
+            layout.apply(&LayoutAction::SnapLeftHalf);
+            layout.apply(&edit);
+            layout.apply(&LayoutAction::SnapLeftHalf);
+            assert_eq!(layout.focused_window().unwrap().width, 600.0, "{edit:?}");
+            layout.apply(&LayoutAction::SnapLeftHalf);
+            assert_eq!(layout.focused_window().unwrap().width, 400.0, "{edit:?}");
+
+            layout.apply(&LayoutAction::Restore);
+            let win = layout.focused_window().unwrap();
+            assert!(win.floating, "{edit:?}");
+            assert_eq!(
+                (win.x, win.y, win.width, win.height),
+                (before.x, before.y, before.width, before.height),
+                "{edit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn floating_changes_should_only_restart_snaps_on_affected_panes() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1200.0, 800.0);
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::SnapRightHalf);
+
+        layout.set_window_floating(1, false);
+        layout.set_window_floating(1, true);
+        layout.set_window_floating(2, true);
+        layout.apply(&LayoutAction::SnapRightHalf);
+        assert_eq!(layout.focused_window().unwrap().width, 400.0);
+
+        layout.focus_window(1);
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        assert_eq!(layout.focused_window().unwrap().width, 600.0);
+        layout.apply(&LayoutAction::Restore);
+        assert!(!layout.focused_window().unwrap().floating);
+
+        layout.set_window_mode(&WindowMode::Tiling);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::SnapRightHalf);
+        assert_eq!(layout.focused_window().unwrap().width, 600.0);
+    }
+
+    #[test]
     fn interleaved_snaps_should_cycle_and_restore_each_window_independently() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
@@ -2765,6 +2888,26 @@ mod tests {
         layout.focus_window(1);
         layout.apply(&LayoutAction::Restore);
         assert!(layout.focused_window().unwrap().floating);
+    }
+
+    #[test]
+    fn deep_room_stacks_should_keep_every_pane_inside_the_workarea() {
+        let mut layout = LayoutState::new();
+        for _ in 2..21 {
+            layout.apply(&LayoutAction::SplitRow);
+        }
+        for (width, height) in [(1000.0, 600.0), (400.0, 240.0)] {
+            layout.set_workarea(width, height);
+            layout.apply(&LayoutAction::EnterRoomStack);
+            let panes = layout.windows();
+            assert_eq!(panes.len(), 21);
+            assert_eq!(panes[2].y, 32.0);
+            assert_eq!((panes[20].y, panes[20].height), (height - 180.0, 180.0));
+            for pane in panes {
+                assert!(pane.x >= 0.0 && pane.width > 0.0 && pane.x + pane.width <= width);
+                assert!(pane.y >= 0.0 && pane.height >= 180.0 && pane.y + pane.height <= height);
+            }
+        }
     }
 
     #[test]
