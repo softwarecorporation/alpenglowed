@@ -40,7 +40,7 @@ use smithay::{
     },
 };
 
-use crate::state::{surface_mapped, Alpenglowed, ClientState};
+use crate::state::{surface_mapped, Alpenglowed, ClientState, ToplevelMapping};
 
 impl Alpenglowed {
     fn repair_keyboard_focus(&mut self) {
@@ -66,6 +66,7 @@ impl CompositorHandler for Alpenglowed {
 
     fn commit(&mut self, surface: &WlSurface) {
         on_commit_buffer_handler::<Self>(surface);
+        let mapped = surface_mapped(surface);
 
         if !is_sync_subsurface(surface) {
             let mut root = surface.clone();
@@ -77,12 +78,12 @@ impl CompositorHandler for Alpenglowed {
                 .iter()
                 .find(|(_, w)| w.toplevel().is_some_and(|t| t.wl_surface() == &root))
             {
-                // A new toplevel is selected before it commits its first buffer.
-                let was_mapped = !window.bbox().is_empty();
                 window.on_commit();
-                let mapped = !window.bbox().is_empty();
-                if *id == self.focused_index && mapped != was_mapped {
-                    self.sync_keyboard_focus(mapped);
+                // Child commits update the bounding box, not the toplevel's mapping.
+                if surface == &root && ToplevelMapping::for_window(window).commit(mapped) {
+                    // A new toplevel is selected before it commits its first buffer.
+                    let focus = (mapped && *id == self.focused_index).then_some(*id);
+                    self.relayout_with_focus(focus);
                 }
             }
         }
@@ -112,7 +113,7 @@ impl CompositorHandler for Alpenglowed {
                 // Mapping, unmapping and interactivity changes need not resize the workarea.
                 self.sync_keyboard_focus(false);
             }
-        } else if !surface_mapped(surface) {
+        } else if !mapped {
             // A popup or desynchronized child can unmap without a layer commit.
             self.repair_keyboard_focus();
         }
