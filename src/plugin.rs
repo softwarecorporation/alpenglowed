@@ -729,47 +729,47 @@ impl Plugin for LayoutPlugin {
                 LayoutAction::SnapBottomHalf,
             ),
             (
-                "Window: Top Left Quarter",
+                "Window: Snap Top Left Quarter",
                 "window management (quarters)",
                 LayoutAction::SnapTopLeft,
             ),
             (
-                "Window: Top Right Quarter",
+                "Window: Snap Top Right Quarter",
                 "window management (quarters)",
                 LayoutAction::SnapTopRight,
             ),
             (
-                "Window: Bottom Left Quarter",
+                "Window: Snap Bottom Left Quarter",
                 "window management (quarters)",
                 LayoutAction::SnapBottomLeft,
             ),
             (
-                "Window: Bottom Right Quarter",
+                "Window: Snap Bottom Right Quarter",
                 "window management (quarters)",
                 LayoutAction::SnapBottomRight,
             ),
             (
-                "Window: First Third",
+                "Window: Snap First Third",
                 "window management (thirds)",
                 LayoutAction::SnapFirstThird,
             ),
             (
-                "Window: Center Third",
+                "Window: Snap Center Third",
                 "window management (thirds)",
                 LayoutAction::SnapCenterThird,
             ),
             (
-                "Window: Last Third",
+                "Window: Snap Last Third",
                 "window management (thirds)",
                 LayoutAction::SnapLastThird,
             ),
             (
-                "Window: First Two Thirds",
+                "Window: Snap First Two Thirds",
                 "window management (two-thirds)",
                 LayoutAction::SnapFirstTwoThirds,
             ),
             (
-                "Window: Last Two Thirds",
+                "Window: Snap Last Two Thirds",
                 "window management (two-thirds)",
                 LayoutAction::SnapLastTwoThirds,
             ),
@@ -849,50 +849,52 @@ impl Plugin for LayoutPlugin {
                 LayoutAction::ExpelWindowFromColumn,
             ),
             (
-                "Niri: Scroll Strip Left",
+                "Niri: Scroll Viewport Left",
                 "niri scrollable strip",
                 LayoutAction::ScrollViewportLeft,
             ),
             (
-                "Niri: Scroll Strip Right",
+                "Niri: Scroll Viewport Right",
                 "niri scrollable strip",
                 LayoutAction::ScrollViewportRight,
             ),
             (
-                "Room: Switch / Cycle Layout",
+                "Cycle Room Layout",
                 "window room (auto / focus / stack / columns / grid)",
                 LayoutAction::CycleRoomLayout,
             ),
             (
-                "Room: Focus Layout",
+                "Enter Room Focus Layout",
                 "window room (60% main + side stack)",
                 LayoutAction::EnterRoomFocus,
             ),
             (
-                "Room: Stack Layout",
+                "Enter Room Stack Layout",
                 "window room (main + cascading peek)",
                 LayoutAction::EnterRoomStack,
             ),
             (
-                "Room: Columns Layout",
+                "Enter Room Columns Layout",
                 "window room (equal columns)",
                 LayoutAction::EnterRoomColumns,
             ),
             (
-                "Room: Grid Layout",
+                "Enter Room Grid Layout",
                 "window room (balanced grid)",
                 LayoutAction::EnterRoomGrid,
             ),
         ]
         .into_iter()
         .filter_map(|(title, subtitle, action)| {
-            score(title, query, matcher).map(|score| PluginResult {
-                plugin_id: self.id().to_string(),
-                title: title.to_string(),
-                subtitle: subtitle.to_string(),
-                score,
-                action: PluginAction::Layout { action },
-            })
+            score(title, query, matcher)
+                .or_else(|| score(action.title(), query, matcher))
+                .map(|score| PluginResult {
+                    plugin_id: self.id().to_string(),
+                    title: title.to_string(),
+                    subtitle: subtitle.to_string(),
+                    score,
+                    action: PluginAction::Layout { action },
+                })
         })
         .collect()
     }
@@ -3337,6 +3339,37 @@ mod tests {
         assert!(results.iter().any(|r| r.title.contains("Balance panes")));
         let results = LayoutPlugin.query("move window left", &SkimMatcherV2::default());
         assert!(results.iter().any(|r| r.title.contains("Move window left")));
+    }
+
+    #[test]
+    fn layout_plugin_finds_fractional_snaps_rooms_and_viewport_actions() {
+        let matcher = SkimMatcherV2::default();
+        for (query, action) in [
+            ("snap top left quarter", LayoutAction::SnapTopLeft),
+            ("snap top right quarter", LayoutAction::SnapTopRight),
+            ("snap bottom left quarter", LayoutAction::SnapBottomLeft),
+            ("snap bottom right quarter", LayoutAction::SnapBottomRight),
+            ("first third", LayoutAction::SnapFirstThird),
+            ("center third", LayoutAction::SnapCenterThird),
+            ("last third", LayoutAction::SnapLastThird),
+            ("first two thirds", LayoutAction::SnapFirstTwoThirds),
+            ("last two thirds", LayoutAction::SnapLastTwoThirds),
+            ("cycle room layout", LayoutAction::CycleRoomLayout),
+            ("room focus", LayoutAction::EnterRoomFocus),
+            ("room stack", LayoutAction::EnterRoomStack),
+            ("room columns", LayoutAction::EnterRoomColumns),
+            ("room grid", LayoutAction::EnterRoomGrid),
+            ("scroll viewport left", LayoutAction::ScrollViewportLeft),
+            ("scroll viewport right", LayoutAction::ScrollViewportRight),
+        ] {
+            for term in [query, action.title()] {
+                let results = LayoutPlugin.query(term, &matcher);
+                let expected = PluginAction::Layout {
+                    action: action.clone(),
+                };
+                assert!(results.iter().any(|r| r.action == expected), "{term}");
+            }
+        }
     }
 
     #[test]

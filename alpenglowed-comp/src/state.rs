@@ -15,6 +15,7 @@ use std::{
 };
 
 use smithay::{
+    backend::renderer::utils::with_renderer_surface_state,
     desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState},
     output::Output,
@@ -29,13 +30,13 @@ use smithay::{
             Display, DisplayHandle, Resource,
         },
     },
-    utils::{Logical, Point, Serial, SERIAL_COUNTER},
+    utils::{IsAlive, Logical, Point, Serial, SERIAL_COUNTER},
     wayland::{
-        compositor::{CompositorClientState, CompositorState},
+        compositor::{get_parent, CompositorClientState, CompositorState},
         output::OutputManagerState,
         selection::data_device::DataDeviceState,
         shell::{
-            wlr_layer::WlrLayerShellState,
+            wlr_layer::{KeyboardInteractivity, Layer, WlrLayerShellState},
             xdg::{ToplevelSurface, XdgShellState},
         },
         shm::ShmState,
@@ -192,6 +193,21 @@ pub enum CompLayoutAction {
 }
 
 impl CompLayoutAction {
+    fn requests_window_focus(self) -> bool {
+        use CompLayoutAction::*;
+        matches!(
+            self,
+            FocusNext
+                | FocusPrevious
+                | FocusFirst
+                | FocusLast
+                | FocusColumnLeft
+                | FocusColumnRight
+                | NextDisplay
+                | PreviousDisplay
+        )
+    }
+
     pub fn from_label(label: &str) -> Option<Self> {
         match label
             .trim()
@@ -541,6 +557,86 @@ fn snap_rect(action: CompLayoutAction, step: u8, workarea: Rect) -> Option<Rect>
 mod layout;
 use layout::{CompLayout, WindowEffect};
 
+const ABOVE_WINDOWS: [Layer; 2] = [Layer::Overlay, Layer::Top];
+
+fn hit_test_stack<T>(
+    mut layer: impl FnMut(Layer) -> Option<T>,
+    window: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    ABOVE_WINDOWS
+        .into_iter()
+        .find_map(&mut layer)
+        .or_else(window)
+        .or_else(|| layer(Layer::Bottom))
+        .or_else(|| layer(Layer::Background))
+}
+
+pub(crate) fn surface_mapped(surface: &WlSurface) -> bool {
+    surface.alive()
+        && with_renderer_surface_state(surface, |state| state.buffer().is_some()) == Some(true)
+}
+
+fn mapped_window(window: &Window) -> Option<&WlSurface> {
+    let root = window.toplevel()?.wl_surface();
+    (window.alive() && surface_mapped(root)).then_some(root)
+}
+
+// Validate both the focused child and its owner: destroying the role need not
+// destroy its wl_surface, and a null-buffer commit unmaps a still-live role.
+fn focus_root(space: &Space<Window>, surface: &WlSurface) -> Option<WlSurface> {
+    if !std::iter::successors(Some(surface.clone()), get_parent).all(|s| surface_mapped(&s)) {
+        return None;
+    }
+    if let Some(layer) = space.layer_for_surface(surface, WindowSurfaceType::ALL) {
+        let root = layer.wl_surface();
+        return (layer.alive() && layer.can_receive_keyboard_focus() && surface_mapped(root))
+            .then(|| root.clone());
+    }
+    space.elements().rev().find_map(|window| {
+        let root = mapped_window(window)?;
+        if !root.id().same_client_as(&surface.id()) {
+            return None;
+        }
+        let mut owns = root == surface;
+        if !owns {
+            window.with_surfaces(|child, _| owns |= child == surface);
+        }
+        owns.then(|| root.clone())
+    })
+}
+
+struct ExclusiveFocus<S> {
+    root: S,
+    restore: Option<S>,
+}
+
+// A temporary exclusive layer must not replace the user's selection, even if
+// another exclusive layer supersedes it before it goes away.
+fn keyboard_target<S: Clone + Eq>(
+    active: &mut Option<ExclusiveFocus<S>>,
+    exclusive: Option<S>,
+    current: Option<S>,
+    window: Option<S>,
+    request_window: bool,
+    owner: impl Fn(&S) -> Option<S>,
+) -> Option<S> {
+    let restore = match active.take() {
+        _ if request_window && window.is_some() => None,
+        Some(previous) => previous.restore,
+        None => current.clone(),
+    };
+    if let Some(root) = exclusive {
+        let target = current
+            .filter(|surface| owner(surface).as_ref() == Some(&root))
+            .unwrap_or_else(|| root.clone());
+        *active = Some(ExclusiveFocus { root, restore });
+        return Some(target);
+    }
+    restore
+        .filter(|surface| owner(surface).is_some())
+        .or(window)
+}
+
 pub struct Alpenglowed {
     #[cfg_attr(not(feature = "winit"), allow(dead_code))]
     pub start_time: Instant,
@@ -567,6 +663,7 @@ pub struct Alpenglowed {
     pub next_window_id: usize,
     // Stable window ID; zero means no window is focused.
     pub focused_index: usize,
+    exclusive_focus: Option<ExclusiveFocus<WlSurface>>,
     pub fullscreen_restore: Vec<(Window, Rect)>,
     pub ipc_socket_path: Option<PathBuf>,
 
@@ -620,6 +717,7 @@ impl Alpenglowed {
             windows: Vec::new(),
             next_window_id: 1,
             focused_index: 0,
+            exclusive_focus: None,
             fullscreen_restore: Vec::new(),
             ipc_socket_path,
             redraw_ping: None,
@@ -744,8 +842,15 @@ impl Alpenglowed {
     }
 
     pub fn relayout(&mut self) {
+        self.relayout_with_focus(None);
+    }
+
+    pub(crate) fn relayout_with_focus(&mut self, request: Option<usize>) {
         let live: Vec<_> = self.windows.iter().map(|(id, _)| *id).collect();
         self.layout.sync_windows(&live);
+        if let Some(id) = request {
+            self.focused_index = id;
+        }
         if !live.contains(&self.focused_index) {
             self.focused_index = live.last().copied().unwrap_or(0);
         }
@@ -791,27 +896,73 @@ impl Alpenglowed {
             self.space.map_element(win.clone(), (x, y), false);
         }
 
-        self.focus_window_at(self.focused_index);
+        // Mapping changes stacking order, independently of who owns the keyboard.
+        if let Some((_, win)) = self
+            .windows
+            .iter()
+            .find(|(id, _)| *id == self.focused_index)
+        {
+            self.space.raise_element(win, true);
+        }
+        self.sync_keyboard_focus(request.is_some());
         self.queue_redraw();
     }
 
-    pub fn focus_window_at(&mut self, id: usize) {
-        let Some((_, win)) = self
-            .windows
-            .iter()
-            .find(|(window_id, _)| *window_id == id)
-            .cloned()
-        else {
+    pub(crate) fn can_focus_surface(&self, surface: &WlSurface) -> bool {
+        focus_root(&self.space, surface).is_some_and(|root| {
+            self.exclusive_focus
+                .as_ref()
+                .is_none_or(|active| root == active.root)
+        })
+    }
+
+    pub(crate) fn sync_keyboard_focus(&mut self, request_window: bool) {
+        let Some(keyboard) = self.seat.get_keyboard() else {
             return;
         };
-        self.focused_index = id;
-        self.space.raise_element(&win, true);
-        if let Some(toplevel) = win.toplevel() {
-            let surface = toplevel.wl_surface().clone();
-            let serial = SERIAL_COUNTER.next_serial();
-            if let Some(keyboard) = self.seat.get_keyboard() {
-                keyboard.set_focus(self, Some(surface), serial);
+        // Smithay caches keyboard interactivity but leaves seat policy to us.
+        // Initial (bufferless) commits and lower layers never claim exclusivity.
+        let exclusive = ABOVE_WINDOWS.into_iter().find_map(|level| {
+            self.space.outputs().find_map(|output| {
+                let map = layer_map_for_output(output);
+                let mut layers = map.layers_on(level).rev();
+                layers
+                    .find(|layer| {
+                        layer.alive()
+                            && layer.cached_state().keyboard_interactivity
+                                == KeyboardInteractivity::Exclusive
+                            && surface_mapped(layer.wl_surface())
+                    })
+                    .map(|layer| layer.wl_surface().clone())
+            })
+        });
+        let mut window = self
+            .windows
+            .iter()
+            .find(|(id, _)| *id == self.focused_index)
+            .and_then(|(_, win)| mapped_window(win));
+        if window.is_none() && !request_window {
+            window = self.space.elements().rev().find_map(mapped_window);
+        }
+        let current = keyboard.current_focus();
+        let target = keyboard_target(
+            &mut self.exclusive_focus,
+            exclusive,
+            current.clone(),
+            window.cloned(),
+            request_window,
+            |surface| focus_root(&self.space, surface),
+        );
+        if current != target {
+            // PopupKeyboardGrab ignores set_focus even if the popup unmapped
+            // or its still-live parent just relinquished exclusivity.
+            if keyboard.is_grabbed() {
+                keyboard.unset_grab(self);
             }
+            if target.is_none() {
+                self.last_press = None;
+            }
+            keyboard.set_focus(self, target, SERIAL_COUNTER.next_serial());
         }
     }
 
@@ -848,7 +999,7 @@ impl Alpenglowed {
                 WindowEffect::Relayout => {}
             }
         }
-        self.relayout();
+        self.relayout_with_focus(action.requests_window_focus().then_some(self.focused_index));
     }
 
     pub fn handle_ipc_command(&mut self, cmd: CompIpcCommand) -> Result<(), String> {
@@ -871,8 +1022,7 @@ impl Alpenglowed {
                     return Err(format!("unknown window {id}"));
                 }
                 self.layout.reveal_focus();
-                self.focused_index = id;
-                self.relayout();
+                self.relayout_with_focus(Some(id));
             }
             CompIpcCommand::Layout(action) => {
                 self.apply_layout_action(action);
@@ -1004,28 +1154,32 @@ impl Alpenglowed {
         &self,
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        if let Some(output) = self.space.outputs().next() {
-            let map = layer_map_for_output(output);
-            if let Some(layer) = map
-                .layer_under(smithay::wayland::shell::wlr_layer::Layer::Overlay, pos)
-                .or_else(|| map.layer_under(smithay::wayland::shell::wlr_layer::Layer::Top, pos))
-            {
-                if let Some(geo) = map.layer_geometry(layer) {
-                    if let Some((surf, offset)) =
-                        layer.surface_under(pos - geo.loc.to_f64(), WindowSurfaceType::ALL)
-                    {
-                        return Some((surf, (geo.loc + offset).to_f64()));
+        let layers = self.space.output_under(pos).next().and_then(|output| {
+            let origin = self.space.output_geometry(output)?.loc;
+            Some((origin, layer_map_for_output(output)))
+        });
+        hit_test_stack(
+            |level| {
+                let (origin, map) = layers.as_ref()?;
+                // layer_under only checks bounding boxes. An input-region hole
+                // must also fall through to earlier surfaces on the same layer.
+                map.layers_on(level).rev().find_map(|layer| {
+                    if !layer.alive() || !surface_mapped(layer.wl_surface()) {
+                        return None;
                     }
-                }
-            }
-        }
-        self.space
-            .element_under(pos)
-            .and_then(|(window, location)| {
-                window
-                    .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
-                    .map(|(surface, offset)| (surface, (location + offset).to_f64()))
-            })
+                    let location = *origin + map.layer_geometry(layer)?.loc;
+                    let (surface, offset) =
+                        layer.surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)?;
+                    Some((surface, (location + offset).to_f64()))
+                })
+            },
+            || {
+                let (window, location) = self.space.element_under(pos)?;
+                let (surface, offset) =
+                    window.surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)?;
+                Some((surface, (location + offset).to_f64()))
+            },
+        )
     }
 }
 
@@ -1048,6 +1202,113 @@ impl ClientData for ClientState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_falls_through_windows_to_bottom_then_background() {
+        let hit = |inputs: &[&'static str]| {
+            let accepts = |name| inputs.contains(&name).then_some(name);
+            hit_test_stack(
+                |level| match level {
+                    Layer::Overlay => accepts("overlay"),
+                    Layer::Top => accepts("panel"),
+                    Layer::Bottom => accepts("dock"),
+                    Layer::Background => accepts("wallpaper"),
+                },
+                || accepts("app"),
+            )
+        };
+        let stack = ["overlay", "panel", "app", "dock", "wallpaper"];
+        for (i, surface) in stack.iter().enumerate() {
+            assert_eq!(hit(&stack[i..]), Some(*surface));
+        }
+        assert_eq!(hit(&[]), None);
+    }
+
+    #[test]
+    fn geometry_preserves_layer_children_but_explicit_focus_selects_the_window() {
+        let target = |action: CompLayoutAction| {
+            keyboard_target(
+                &mut None,
+                None,
+                Some("panel child"),
+                Some("app"),
+                action.requests_window_focus(),
+                |_| Some("panel"),
+            )
+        };
+        assert_eq!(
+            target(CompLayoutAction::ScrollViewportRight),
+            Some("panel child")
+        );
+        assert_eq!(target(CompLayoutAction::FocusFirst), Some("app"));
+        assert_eq!(target(CompLayoutAction::FocusColumnRight), Some("app"));
+    }
+
+    #[test]
+    fn stacked_exclusive_layers_restore_the_original_interactive_layer() {
+        let mut active = None;
+        let mut focus = Some("panel");
+        let mut commit = |exclusive: Option<&'static str>| {
+            focus = keyboard_target(&mut active, exclusive, focus, Some("app"), false, |s| {
+                Some(*s)
+            });
+            focus
+        };
+        assert_eq!(commit(Some("launcher")), Some("launcher"));
+        assert_eq!(commit(Some("prompt")), Some("prompt"));
+        assert_eq!(commit(Some("launcher")), Some("launcher"));
+        assert_eq!(commit(None), Some("panel"));
+    }
+
+    #[test]
+    fn explicit_window_selection_waits_for_exclusive_focus_to_end() {
+        let mut active = None;
+        let mut focus = Some("panel");
+        let mut update = |exclusive: Option<&'static str>, request| {
+            focus = keyboard_target(&mut active, exclusive, focus, Some("app"), request, |s| {
+                Some(*s)
+            });
+            focus
+        };
+        assert_eq!(update(Some("prompt"), false), Some("prompt"));
+        assert_eq!(update(Some("prompt"), true), Some("prompt"));
+        assert_eq!(update(None, false), Some("app"));
+    }
+
+    #[test]
+    fn unavailable_layers_fall_back_to_a_live_window_or_clear_focus() {
+        for exclusive in [Some("prompt"), None] {
+            for window in [Some("app"), None] {
+                let mut active = None;
+                let focus =
+                    keyboard_target(&mut active, exclusive, Some("panel"), window, false, |s| {
+                        Some(*s)
+                    });
+                assert_eq!(
+                    keyboard_target(&mut active, None, focus, window, false, |_| None),
+                    window
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exclusive_layer_keeps_its_focused_popup_until_the_popup_disappears() {
+        let mut active = None;
+        let focus = keyboard_target(
+            &mut active,
+            Some("launcher"),
+            Some("popup"),
+            None,
+            false,
+            |_| Some("launcher"),
+        );
+        assert_eq!(focus, Some("popup"));
+        assert_eq!(
+            keyboard_target(&mut active, Some("launcher"), focus, None, false, |_| None),
+            Some("launcher")
+        );
+    }
 
     #[test]
     fn parse_ipc_json_should_decode_session_requests() {
