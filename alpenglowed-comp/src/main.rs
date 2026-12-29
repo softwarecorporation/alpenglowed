@@ -14,6 +14,7 @@
 
 mod handlers;
 mod input;
+mod ipc;
 mod state;
 #[cfg(feature = "winit")]
 mod winit;

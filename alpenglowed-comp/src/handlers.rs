@@ -14,12 +14,9 @@ use smithay::{
     },
     input::{pointer::Focus, Seat, SeatHandler, SeatState},
     output::Output,
-    reexports::{
-        wayland_protocols::xdg::shell::server::xdg_toplevel,
-        wayland_server::{
-            protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
-            Client,
-        },
+    reexports::wayland_server::{
+        protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
+        Client,
     },
     utils::Serial,
     wayland::{
@@ -204,10 +201,13 @@ impl XdgShellHandler for Alpenglowed {
         surface.send_configure();
 
         let window = Window::new_wayland_window(surface);
-        let n = self.space.elements().count() as i32;
+        let n = self.windows.len() as i32;
         let loc = (40 + n * 32, 40 + n * 32);
+        let id = self.next_window_id;
+        self.next_window_id += 1;
+        self.windows.push((id, window.clone()));
         self.space.map_element(window, loc, true);
-        self.focused_index = self.space.elements().count().saturating_sub(1);
+        self.focused_index = id;
         self.relayout();
     }
 
@@ -256,24 +256,30 @@ impl XdgShellHandler for Alpenglowed {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.floating_surfaces.retain(|s| s != surface.wl_surface());
         let window = self
-            .space
-            .elements()
-            .find(|w| w.toplevel().map(|t| t == &surface).unwrap_or(false))
-            .cloned();
+            .windows
+            .iter()
+            .find(|(_, w)| w.toplevel() == Some(&surface))
+            .map(|(_, w)| w.clone());
         if let Some(window) = window {
             self.space.unmap_elem(&window);
-            self.relayout();
+            self.windows.retain(|(_, win)| win != &window);
+            self.fullscreen_restore.retain(|(win, _)| win != &window);
         }
+        self.relayout();
     }
 
-    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
-        let (_, _, ww, wh) = self.output_workarea();
-        surface.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Fullscreen);
-            state.size = Some((ww, wh).into());
-        });
-        surface.send_configure();
-        self.queue_redraw();
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, output: Option<WlOutput>) {
+        self.set_fullscreen(
+            &surface,
+            true,
+            output.as_ref().and_then(Output::from_resource),
+        );
+        self.relayout();
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        self.set_fullscreen(&surface, false, None);
+        self.relayout();
     }
 }
 
@@ -293,7 +299,29 @@ impl SeatHandler for Alpenglowed {
     ) {
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
+    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        let Some(surface) = focused else {
+            return;
+        };
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some((id, window)) = self
+            .windows
+            .iter()
+            .find(|(_, w)| {
+                w.toplevel()
+                    .map(|t| t.wl_surface() == &root)
+                    .unwrap_or(false)
+            })
+            .cloned()
+        {
+            self.focused_index = id;
+            self.space.raise_element(&window, true);
+            self.queue_redraw();
+        }
+    }
 }
 
 impl smithay::wayland::output::OutputHandler for Alpenglowed {}

@@ -5,7 +5,7 @@ use fuzzy_matcher::skim::SkimMatcherV2;
 use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(feature = "full")]
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -396,23 +396,40 @@ impl Plugin for FileSearchPlugin {
             return Vec::new();
         }
 
-        let mut results: Vec<PluginResult> = cached_searchable_files()
-            .iter()
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(crate::shell::file_search_command(search))
+            .output()
+            .ok()
+            .filter(|output| output.status.success());
+        let stdout = output
+            .as_ref()
+            .map(|output| String::from_utf8_lossy(&output.stdout))
+            .unwrap_or_default();
+        let mut paths: Vec<&str> = stdout.lines().filter(|path| !path.is_empty()).collect();
+        let from_cache = paths.is_empty();
+        if from_cache {
+            paths.extend(cached_searchable_files().iter().map(String::as_str));
+        }
+
+        let mut results: Vec<PluginResult> = paths
+            .into_iter()
             .filter_map(|path| {
                 let filename = std::path::Path::new(path)
                     .file_name()
-                    .map(|n| n.to_string_lossy())
-                    .unwrap_or(std::borrow::Cow::Borrowed(path.as_str()));
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(path);
                 matcher
-                    .fuzzy_match(&filename, search)
+                    .fuzzy_match(filename, search)
                     .or_else(|| matcher.fuzzy_match(path, search))
+                    .or((!from_cache).then_some(1))
                     .map(|score| PluginResult {
                         plugin_id: self.id().to_string(),
                         title: filename.to_string(),
                         subtitle: path.to_string(),
                         score: score.min(100),
                         action: PluginAction::Shell {
-                            command: format!("xdg-open {}", shell_single_quote(path)),
+                            command: crate::shell::open_file_command(path),
                         },
                     })
             })
@@ -512,10 +529,6 @@ impl Plugin for ShellPlugin {
 
     fn query(&self, query: &str, _matcher: &SkimMatcherV2) -> Vec<PluginResult> {
         let trimmed = query.trim();
-        if trimmed.is_empty() || (!trimmed.starts_with('>') && !trimmed.starts_with('!')) {
-            return Vec::new();
-        }
-
         if let Some(cmd) = trimmed.strip_prefix(">'").map(str::trim) {
             if !cmd.is_empty() {
                 return vec![PluginResult {
@@ -528,11 +541,13 @@ impl Plugin for ShellPlugin {
                     },
                 }];
             }
+            return Vec::new();
         }
 
+        // Only a spaced bang is a shell prompt. !name belongs to macros and search.
         let command = trimmed
             .strip_prefix('>')
-            .or_else(|| trimmed.strip_prefix('!'))
+            .or_else(|| trimmed.strip_prefix("! "))
             .map(str::trim)
             .unwrap_or("");
         if command.is_empty() {
@@ -587,24 +602,30 @@ impl Plugin for WindowModePlugin {
     }
 
     fn query(&self, query: &str, matcher: &SkimMatcherV2) -> Vec<PluginResult> {
-        let mode_titles: &[(&str, &str, WindowMode)] = &[
-            ("Niri strip windows", "window mode", WindowMode::NiriStrip),
-            ("Tile windows", "window mode", WindowMode::Tiling),
-            ("Float windows", "window mode", WindowMode::Floating),
-            ("Monocle windows", "window mode", WindowMode::Monocle),
-            ("Stack windows", "window mode", WindowMode::Stack),
-            ("Center windows", "window mode", WindowMode::Center),
-            ("Grid windows", "window mode", WindowMode::Grid),
+        let requested = WindowMode::from_label(query);
+        let mode_titles = [
+            ("Tile windows", WindowMode::Tiling),
+            ("Float windows", WindowMode::Floating),
+            ("Monocle windows", WindowMode::Monocle),
+            ("Stack windows", WindowMode::Stack),
+            ("Center windows", WindowMode::Center),
+            ("Grid windows", WindowMode::Grid),
+            ("Niri strip windows", WindowMode::NiriStrip),
         ];
         let mut results = mode_titles
-            .iter()
-            .filter_map(|(title, subtitle, mode)| {
-                score(title, query, matcher).map(|score| PluginResult {
+            .into_iter()
+            .filter_map(|(title, mode)| {
+                let score = if requested == Some(mode) {
+                    i64::MAX
+                } else {
+                    score(title, query, matcher)?
+                };
+                Some(PluginResult {
                     plugin_id: self.id().to_string(),
                     title: title.to_string(),
-                    subtitle: subtitle.to_string(),
+                    subtitle: mode.title().to_string(),
                     score,
-                    action: PluginAction::SetWindowMode { mode: *mode },
+                    action: PluginAction::SetWindowMode { mode },
                 })
             })
             .collect::<Vec<_>>();
@@ -1528,10 +1549,10 @@ impl Plugin for HelpPlugin {
                 "Help: launcher",
                 "type to search apps, actions, and plugins",
             ),
-            ("Help: shell", "prefix with > to run a shell command"),
+            ("Help: shell", "type > command or ! command (with a space)"),
             ("Help: capture", "prefix with >' to capture command output"),
             ("Help: files", "prefix with / to search files"),
-            ("Help: web", "prefix with ? to search the web"),
+            ("Help: web", "type ?query, !gh query, or !crates query"),
             ("Help: emoji", "prefix with : to find emoji"),
             (
                 "Help: clipboard",
@@ -1558,13 +1579,13 @@ impl Plugin for HelpPlugin {
             ),
             (
                 "Help: snippets",
-                "type snippet, snip, or ; to copy text snippets",
+                "type snippet, snip, ;sig, or !shrug to copy text snippets",
             ),
             ("Help: dictionary", "type define <word> or dict <word>"),
             ("Help: notes", "type note or note: <text> to manage notes"),
             (
                 "Help: window modes",
-                "tile, float, monocle, stack, center, grid",
+                "tile, float, monocle, stack, center, grid, niri",
             ),
             (
                 "Help: shortcuts",
@@ -1812,7 +1833,16 @@ impl Plugin for RecentFilesPlugin {
         if !query.trim().to_lowercase().starts_with("recent") {
             return Vec::new();
         }
-        let files = cached_searchable_files();
+        let now = std::time::SystemTime::now();
+        let mut files: Vec<_> = cached_searchable_files()
+            .iter()
+            .filter_map(|path| {
+                let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+                let age = now.duration_since(modified).ok()?;
+                (age.as_secs() < 86_400).then_some((age, path))
+            })
+            .collect();
+        files.sort_unstable();
         if files.is_empty() {
             return vec![PluginResult {
                 plugin_id: self.id().to_string(),
@@ -1823,9 +1853,9 @@ impl Plugin for RecentFilesPlugin {
             }];
         }
         files
-            .iter()
+            .into_iter()
             .take(8)
-            .map(|path| {
+            .map(|(_, path)| {
                 let filename = std::path::Path::new(path)
                     .file_name()
                     .map(|n| n.to_string_lossy())
@@ -1836,7 +1866,7 @@ impl Plugin for RecentFilesPlugin {
                     subtitle: path.to_string(),
                     score: 100,
                     action: PluginAction::Shell {
-                        command: format!("xdg-open {}", shell_single_quote(path)),
+                        command: crate::shell::open_file_command(path),
                     },
                 }
             })
@@ -1991,23 +2021,27 @@ pub fn expand_macro_template(template: &str, argument: &str) -> String {
     let date_str = format!("{year:04}-{m:02}-{d:02}");
     let time_str = format!("{hours:02}:{mins:02}");
     let iso_str = format!("{date_str}T{hours:02}:{mins:02}:{rem_secs:02}Z");
-    let pid = std::process::id();
-    let uuid_str = format!(
-        "{:08x}-{:04x}-4{:03x}-8{:03x}-{:012x}",
-        (secs & 0xffff_ffff) as u32,
-        ((secs >> 32) & 0xffff) as u16,
-        (pid & 0x0fff) as u16,
-        ((pid >> 12) & 0x0fff) as u16,
-        ((secs.wrapping_mul(0x5851_f42d_4c95_7f2d)) & 0xffff_ffff_ffff)
-    );
-
-    template
+    let mut expanded = template
         .replace("{date}", &date_str)
         .replace("{time}", &time_str)
         .replace("{datetime}", &iso_str)
-        .replace("{iso}", &iso_str)
-        .replace("{uuid}", &uuid_str)
-        .replace("{argument}", argument)
+        .replace("{iso}", &iso_str);
+    if template.contains("{uuid}") {
+        let mut bytes = [0_u8; 16];
+        if std::fs::File::open("/dev/urandom")
+            .and_then(|mut file| file.read_exact(&mut bytes))
+            .is_ok()
+        {
+            bytes[6] = (bytes[6] & 0x0f) | 0x40;
+            bytes[8] = (bytes[8] & 0x3f) | 0x80;
+            let mut uuid = format!("{:032x}", u128::from_be_bytes(bytes));
+            for index in [20, 16, 12, 8] {
+                uuid.insert(index, '-');
+            }
+            expanded = expanded.replace("{uuid}", &uuid);
+        }
+    }
+    expanded.replace("{argument}", argument)
 }
 
 pub fn resolve_text_macro(input: &str) -> Option<(String, String, String)> {
@@ -2048,6 +2082,18 @@ impl Plugin for SnippetsPlugin {
         if trimmed.is_empty() {
             return Vec::new();
         }
+        let snippet = |name: &str, bang: &str, expanded: &str, score| PluginResult {
+            plugin_id: self.id().to_string(),
+            title: format!("Snippet: {name}"),
+            subtitle: format!("{bang} → {expanded}"),
+            score,
+            action: PluginAction::Shell {
+                command: clipboard_copy_command(expanded),
+            },
+        };
+        if let Some((name, bang, expanded)) = resolve_text_macro(trimmed) {
+            return vec![snippet(&name, &bang, &expanded, i64::MAX)];
+        }
         let needle = trimmed
             .strip_prefix("snip ")
             .or_else(|| trimmed.strip_prefix("snippet "))
@@ -2068,15 +2114,7 @@ impl Plugin for SnippetsPlugin {
                 };
                 matched.map(|score| {
                     let expanded = expand_macro_template(m.template, "");
-                    PluginResult {
-                        plugin_id: self.id().to_string(),
-                        title: format!("Snippet: {}", m.name),
-                        subtitle: format!("{} → {expanded}", m.bang),
-                        score,
-                        action: PluginAction::Shell {
-                            command: clipboard_copy_command(&expanded),
-                        },
-                    }
+                    snippet(m.name, m.bang, &expanded, score)
                 })
             })
             .collect()
@@ -2794,7 +2832,7 @@ pub fn browser_search_url(engine_name: &str, query: &str) -> String {
     let clean = engine_name.trim_start_matches('!');
     match clean {
         "rs" | "docs.rs" => return format!("https://docs.rs/releases/search?query={encoded}"),
-        "crates" | "cargo" => return format!("https://crates.io/search?q={encoded}"),
+        "crates" | "crates.io" | "cargo" => return format!("https://crates.io/search?q={encoded}"),
         "arch" | "archwiki" => {
             return format!("https://wiki.archlinux.org/index.php?search={encoded}")
         }
@@ -2934,6 +2972,10 @@ pub fn parse_browser_command(input: &str) -> Option<BrowserCommand> {
     None
 }
 
+#[allow(
+    dead_code,
+    reason = "The standalone launcher does not render inline browser hints"
+)]
 pub fn browser_hint_for(input: &str) -> Option<String> {
     match parse_browser_command(input)? {
         BrowserCommand::Navigate(url) => Some(format!("↵  open {url}")),
@@ -2969,6 +3011,10 @@ impl Default for BrowserTransportState {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "Rover owns the live browser tab state")
+)]
 impl BrowserTransportState {
     pub fn new() -> Self {
         Self {
@@ -3159,6 +3205,10 @@ impl Plugin for BrowserPlugin {
     }
 }
 
+#[allow(
+    dead_code,
+    reason = "Rover renders inline answers separately from the help list"
+)]
 pub fn help_answer_for(query: &str) -> Option<(String, String)> {
     let trimmed = query.trim();
     let topic = trimmed
@@ -3182,7 +3232,7 @@ pub fn help_answer_for(query: &str) -> Option<(String, String)> {
             "help: zero-chrome browser transport",
         ),
         "terminal" | "shell" => (
-            "Terminal: prefix with > or ! to run shell commands inline inside the bar",
+            "Terminal: type > command or ! command (with a space) to run a shell command",
             "help: inline terminal",
         ),
         "windows" | "mode" | "tiling" => (
@@ -3270,6 +3320,7 @@ mod tests {
         assert!(titles.contains(&"Stack windows"));
         assert!(titles.contains(&"Center windows"));
         assert!(titles.contains(&"Grid windows"));
+        assert!(titles.contains(&"Niri strip windows"));
     }
 
     #[test]
@@ -3348,6 +3399,75 @@ mod tests {
     fn shell_single_quote_escapes_embedded_quotes() {
         assert_eq!(shell_single_quote("hello"), "'hello'");
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn bang_macros_copy_text_and_only_a_spaced_bang_runs_a_command() {
+        let registry = PluginRegistry::with_role(crate::role::SessionRole::Potato);
+        let matcher = SkimMatcherV2::default();
+        for (input, text) in [
+            ("!shrug", "¯\\_(ツ)_/¯"),
+            ("!sig", "Best regards,\nAlpenglow"),
+            (";sig", "Best regards,\nAlpenglow"),
+        ] {
+            let results = registry.query_with_windows(input, &matcher, &[]);
+            assert_eq!(results[0].plugin_id, "snippets");
+            assert_eq!(
+                results[0].action,
+                PluginAction::Shell {
+                    command: clipboard_copy_command(text),
+                }
+            );
+        }
+        for input in ["!gh smithay", "!unknown"] {
+            let results = registry.query_with_windows(input, &matcher, &[]);
+            assert!(!results
+                .iter()
+                .any(|r| matches!(r.plugin_id.as_str(), "shell" | "browser")));
+        }
+        let results = registry.query_with_windows("! ls -la", &matcher, &[]);
+        assert_eq!(
+            results[0].action,
+            PluginAction::Shell {
+                command: "ls -la".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn uuid_macro_generates_distinct_version_four_values() {
+        let (_, _, first) = resolve_text_macro("!uuid").unwrap();
+        let (_, _, second) = resolve_text_macro(";uuid").unwrap();
+        assert_ne!(first, second);
+        for uuid in [first, second] {
+            assert_eq!(uuid.len(), 36);
+            assert_eq!(uuid.as_bytes()[14], b'4');
+            assert!(matches!(uuid.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        }
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn search_bangs_open_the_requested_engine_with_encoded_text() {
+        let registry = PluginRegistry::with_role(crate::role::SessionRole::Desktop);
+        let matcher = SkimMatcherV2::default();
+        for (bang, base) in [
+            ("!gh", "https://github.com/search?q="),
+            ("!rs", "https://docs.rs/releases/search?query="),
+            ("!crates", "https://crates.io/search?q="),
+            ("!arch", "https://wiki.archlinux.org/index.php?search="),
+            ("!hn", "https://hn.algolia.com/?q="),
+        ] {
+            let input = format!("{bang} rust & C++");
+            let results = registry.query_with_windows(&input, &matcher, &[]);
+            assert_eq!(
+                results[0].action,
+                PluginAction::Shell {
+                    command: format!("xdg-open '{base}rust%20%26%20C%2B%2B'"),
+                }
+            );
+            assert!(!results.iter().any(|r| r.plugin_id == "shell"));
+        }
     }
 
     #[test]
@@ -3586,13 +3706,16 @@ mod tests {
     #[test]
     fn niri_strip_mode_and_layout_actions_are_exposed_by_plugins() {
         let matcher = SkimMatcherV2::default();
-        let modes = WindowModePlugin.query("niri", &matcher);
-        assert!(modes.iter().any(|r| {
-            r.action
-                == PluginAction::SetWindowMode {
+        let registry = PluginRegistry::with_role(crate::role::SessionRole::Potato);
+        for label in ["niri", "niri_strip", "columns"] {
+            let modes = registry.query_with_windows(label, &matcher, &[]);
+            assert_eq!(
+                modes[0].action,
+                PluginAction::SetWindowMode {
                     mode: WindowMode::NiriStrip,
                 }
-        }));
+            );
+        }
         let cycle_width = LayoutPlugin.query("Niri: Cycle Column Width", &matcher);
         assert!(cycle_width.iter().any(|r| {
             r.action

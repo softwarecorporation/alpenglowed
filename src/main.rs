@@ -10,6 +10,7 @@ mod plugin;
 mod role;
 mod runner;
 mod session;
+mod shell;
 mod terminal;
 
 use crepuscularity_core::context::{TemplateContext, TemplateValue};
@@ -3034,9 +3035,14 @@ fn open_or_focus_settings(desktop: &Entity<DesktopModel>, cx: &mut App) {
     open_settings_window(desktop, cx);
 }
 
-fn main() {
-    let options = UiOptions::from_env();
+fn session_role_or_exit() -> role::SessionRole {
+    role::SessionRole::resolve().unwrap_or_else(|error| {
+        eprintln!("{}", error.message());
+        std::process::exit(2);
+    })
+}
 
+fn main() {
     if std::env::args().any(|arg| arg == "--help") {
         eprintln!("alpenglowed — Alpenglow desktop shell");
         eprintln!("Flags:");
@@ -3065,10 +3071,7 @@ fn main() {
             .ok()
             .and_then(|m| WindowMode::from_label(&m))
             .unwrap_or(WindowMode::Tiling);
-        if let Err(error) = role::SessionRole::resolve() {
-            eprintln!("{}", error.message());
-            std::process::exit(2);
-        }
+        session_role_or_exit();
         println!("{}", de::DesktopState::detect(mode.label()).polybar());
         return;
     }
@@ -3122,6 +3125,8 @@ fn main() {
         }
         return;
     }
+
+    let options = UiOptions::from_env();
 
     let compositor_requested = std::env::args().any(|arg| arg == "--compositor");
     let start_compositor = compositor_requested
@@ -3220,13 +3225,7 @@ impl UiOptions {
     fn from_env() -> Self {
         let cfg = config::Config::load();
 
-        let role = match role::SessionRole::resolve() {
-            Ok(role) => role,
-            Err(error) => {
-                eprintln!("{}", error.message());
-                std::process::exit(2);
-            }
-        };
+        let role = session_role_or_exit();
         let status_bar = std::env::args().any(|arg| arg == "--status-bar")
             || matches!(
                 std::env::var("ALPENGLOWED_STATUS_BAR").as_deref(),
@@ -3287,9 +3286,7 @@ fn polybar_module(name: &str) -> String {
             .map(|state| state.mode)
             .filter(|mode| !mode.trim().is_empty())
             .unwrap_or_else(|| "launcher".to_string()),
-        "role" => role::SessionRole::resolve()
-            .map(|role| role.label().to_string())
-            .unwrap_or_else(|_| "desktop".to_string()),
+        "role" => session_role_or_exit().label().to_string(),
         "backend" => polybar_backend(&de::DesktopState::detect("tiling")),
         "battery" => battery_value().unwrap_or_else(|| "battery unavailable".to_string()),
         "load" => load_value().unwrap_or_else(|| "load unavailable".to_string()),

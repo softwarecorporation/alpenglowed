@@ -100,6 +100,8 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
                         None,
                     );
                     output.set_preferred(mode);
+                    smithay::desktop::layer_map_for_output(&output).arrange();
+                    state.relayout();
                     backend.window().request_redraw();
                 }
                 WinitEvent::Input(event) => {
@@ -142,6 +144,17 @@ pub fn run(event_loop: &mut EventLoop<'static, Alpenglowed>, state: &mut Alpengl
                             |_, _| Some(output.clone()),
                         )
                     });
+                    {
+                        let map = smithay::desktop::layer_map_for_output(&output);
+                        for layer in map.layers() {
+                            layer.send_frame(
+                                &output,
+                                state.start_time.elapsed(),
+                                Some(Duration::ZERO),
+                                |_, _| Some(output.clone()),
+                            );
+                        }
+                    }
                     state.space.refresh();
                     state.popups.cleanup();
                     let _ = state.display_handle.flush_clients();
