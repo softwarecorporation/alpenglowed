@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crepuscularity_gpui::prelude::*;
@@ -176,31 +177,65 @@ pub fn webapp_desktop_path(url: &str) -> PathBuf {
 }
 
 /// Installs the given URL as a native Freedesktop `.desktop` web application in `~/.local/share/applications/`.
-pub fn install_web_app(title: &str, url: &str) -> std::io::Result<PathBuf> {
+pub fn install_web_app(title: &str, url: &str) -> io::Result<PathBuf> {
     let path = webapp_desktop_path(url);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    write_web_app(&path, title, url)?;
+    Ok(path)
+}
+
+fn write_web_app(path: &Path, title: &str, url: &str) -> io::Result<()> {
+    let parsed =
+        url::Url::parse(url).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    // The URL parser can otherwise repair missing slashes or silently drop newlines.
+    let has_authority = url.split_once("://").is_some_and(|(scheme, rest)| {
+        scheme.eq_ignore_ascii_case(parsed.scheme()) && !rest.starts_with(['/', '\\'])
+    });
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !parsed.has_host()
+        || !has_authority
+        || url.chars().any(char::is_control)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected an absolute HTTP(S) URL without control characters",
+        ));
     }
-    let clean_title = if title.trim().is_empty() {
-        slugify_domain(url)
-    } else {
-        title.trim().to_string()
+
+    let slug = slugify_domain(url);
+    let title = title.replace(char::is_control, " ").replace('\\', r"\\");
+    let clean_title = match title.trim() {
+        "" => slug.as_str(),
+        name => name,
     };
+    let comment_url = parsed.as_str().replace('\\', r"\\");
+
+    // Exec quoting and literal percent signs are decoded after desktop string escapes.
+    let mut exec_url = String::with_capacity(parsed.as_str().len());
+    for ch in parsed.as_str().chars() {
+        match ch {
+            '%' => exec_url.push('%'),
+            '"' | '`' | '$' | '\\' => exec_url.push('\\'),
+            _ => {}
+        }
+        exec_url.push(ch);
+    }
+    let exec_url = exec_url.replace('\\', r"\\");
     let desktop_entry = format!(
         "[Desktop Entry]\n\
          Version=1.0\n\
          Type=Application\n\
          Name={clean_title}\n\
-         Comment=Web Application ({url})\n\
-         Exec=alpenglowed open {url}\n\
+         Comment=Web Application ({comment_url})\n\
+         Exec=alpenglowed open \"{exec_url}\"\n\
          Icon=web-browser-symbolic\n\
          Terminal=false\n\
          Categories=Network;WebBrowser;\n\
-         StartupWMClass=alpenglow-webapp-{}\n",
-        slugify_domain(url)
+         StartupWMClass=alpenglow-webapp-{slug}\n"
     );
-    std::fs::write(&path, desktop_entry)?;
-    Ok(path)
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, desktop_entry)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -212,7 +247,8 @@ pub struct BrowserTabDisplay {
 
 fn extract_page_links(url: &str, html: &str) -> Vec<(String, String)> {
     let mut links = Vec::new();
-    let lower = html.to_lowercase();
+    // HTML tag names are ASCII; offsets must still index the original UTF-8.
+    let lower = html.to_ascii_lowercase();
     let base_host = if let Some(slash_idx) = url.get(8..).and_then(|r| r.find('/')) {
         &url[..8 + slash_idx]
     } else {
@@ -267,7 +303,7 @@ fn extract_page_links(url: &str, html: &str) -> Vec<(String, String)> {
 /// Strips <script>...</script> and <style>...</style> blocks to prevent JS/CSS leaking into readable reader text.
 fn strip_script_and_style(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let mut cursor = 0;
     while cursor < html.len() {
         let script_pos = lower[cursor..].find("<script");
@@ -429,7 +465,7 @@ fn default_quicklinks() -> Vec<(String, String)> {
 }
 
 fn extract_tag_content(html: &str, tag: &str) -> Option<String> {
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let open_pat = format!("<{tag}");
     let close_pat = format!("</{tag}>");
     let start_tag = lower.find(&open_pat)?;
@@ -440,7 +476,7 @@ fn extract_tag_content(html: &str, tag: &str) -> Option<String> {
 
 fn extract_all_tag_contents(html: &str, tag: &str) -> Vec<String> {
     let mut results = Vec::new();
-    let lower = html.to_lowercase();
+    let lower = html.to_ascii_lowercase();
     let open_pat = format!("<{tag}");
     let close_pat = format!("</{tag}>");
     let mut cursor = 0;
@@ -2504,16 +2540,107 @@ mod tests {
     }
 
     #[test]
+    fn reader_keeps_utf8_offsets_when_matching_mixed_case_tags() {
+        // Each İ grows by one byte when lowercased with Unicode rules.
+        let visible = "İİ<TITLE>東京 Café</TITLE><P>雪が降っています</P><A href=\"/Café\">東京</A>";
+        let html = format!("{visible}<ScRiPt>skip</ScRiPt>世<STYLE>skip</STYLE>界");
+        let cleaned = strip_script_and_style(&html);
+        assert_eq!(cleaned, format!("{visible}世界"));
+        assert_eq!(
+            extract_tag_content(&cleaned, "title").as_deref(),
+            Some("東京 Café")
+        );
+        assert_eq!(
+            extract_all_tag_contents(&cleaned, "p"),
+            ["雪が降っています"]
+        );
+        assert_eq!(
+            extract_page_links("https://example.org", &html),
+            [("東京".to_string(), "https://example.org/Café".to_string())]
+        );
+    }
+
+    fn test_web_app(title: &str, url: &str) -> io::Result<String> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "alpenglow-webapp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let dir = root.join("applications");
+        let path = dir.join("test.desktop");
+        let result = write_web_app(&path, title, url);
+        let created = dir.exists();
+        let content = result.and_then(|()| std::fs::read_to_string(path));
+        std::fs::remove_dir_all(root).unwrap();
+        if matches!(&content, Err(err) if err.kind() == io::ErrorKind::InvalidInput) {
+            assert!(!created, "invalid input created an applications directory");
+        }
+        content
+    }
+
+    #[test]
     fn install_web_app_writes_valid_freedesktop_desktop_file() {
-        let tmp = std::env::temp_dir().join(format!("alpenglow-xdg-test-{}", std::process::id()));
-        std::env::set_var("XDG_DATA_HOME", &tmp);
-        let path =
-            install_web_app("Rust Docs", "https://docs.rs").expect("should write .desktop entry");
-        let content = std::fs::read_to_string(&path).expect("read .desktop file");
-        assert!(content.contains("[Desktop Entry]"));
-        assert!(content.contains("Name=Rust Docs"));
-        assert!(content.contains("Exec=alpenglowed open https://docs.rs"));
-        let _ = std::fs::remove_dir_all(&tmp);
+        let content = test_web_app("Rust Docs", "https://docs.rs").unwrap();
+        assert!(content.starts_with("[Desktop Entry]\n"));
+        assert!(content.contains("\nName=Rust Docs\n"));
+        assert!(content.contains("\nExec=alpenglowed open \"https://docs.rs/\"\n"));
+
+        let fallback = test_web_app("\t ", "https://docs.rs/gpui").unwrap();
+        assert!(fallback.contains("\nName=docs-rs\n"));
+    }
+
+    #[test]
+    fn web_app_escapes_desktop_values_and_one_literal_exec_argument() {
+        let content = test_web_app(
+            "Café\\n\nExec=extra\r[Other]\0",
+            r#"http://localhost:8080/a%2Fb?q=one two&x="$5"&tag=`x`&path=\n%u#here"#,
+        )
+        .unwrap();
+        assert!(content.contains("\nName=Café\\\\n Exec=extra [Other]\n"));
+        let comment = concat!(
+            "Comment=Web Application (http://localhost:8080/a%2Fb?",
+            r"q=one%20two&x=%22$5%22&tag=`x`&path=\\n%u#here)"
+        );
+        assert!(content.lines().any(|line| line == comment));
+        let commands: Vec<_> = content
+            .lines()
+            .filter(|line| line.starts_with("Exec="))
+            .collect();
+        assert_eq!(
+            commands,
+            [concat!(
+                r#"Exec=alpenglowed open "http://localhost:8080/a%%2Fb?"#,
+                r#"q=one%%20two&x=%%22\\$5%%22&tag=\\`x\\`&path=\\\\n%%u#here""#
+            )]
+        );
+    }
+
+    #[test]
+    fn web_app_rejects_invalid_urls_before_writing() {
+        for url in [
+            "file:///tmp/page",
+            "javascript:alert(1)",
+            "ftp://example.org/",
+            "https:example.org",
+            "https:///path",
+            r"https://\path",
+            "https://",
+            "https://bad host/",
+            "http://example.org:bad/",
+            "https://example.org/\nExec=extra",
+            "https://example.org/\r[Other]",
+            "https://example.org/\ttext",
+            "https://example.org/\0text",
+        ] {
+            assert_eq!(
+                test_web_app("Example", url).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{url:?}"
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,6 @@
 use std::{
     cell::Cell,
     io::Write,
-    os::unix::net::UnixListener,
     path::PathBuf,
     process::{Child, Command},
     sync::Arc,
@@ -1092,23 +1091,17 @@ impl Alpenglowed {
     }
 
     fn init_ipc_socket(event_loop: &mut EventLoop<'static, Self>) -> Option<PathBuf> {
-        let path = std::env::var_os("ALPENGLOW_SESSION_CONTROL")
+        let requested = std::env::var_os("ALPENGLOW_SESSION_CONTROL").map(PathBuf::from);
+        // Even if setup fails, our children must not control the parent session.
+        std::env::remove_var("ALPENGLOW_SESSION_CONTROL");
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                let base = std::env::var_os("XDG_RUNTIME_DIR")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(std::env::temp_dir);
-                let dir = base.join("alpenglowed");
-                let _ = std::fs::create_dir_all(&dir);
-                dir.join(format!("session-{}.sock", std::process::id()))
-            });
-        let _ = std::fs::remove_file(&path);
-        let listener = UnixListener::bind(&path).ok()?;
+            .unwrap_or_else(std::env::temp_dir);
+        let (listener, path) = crate::ipc::bind_session(requested, &runtime).ok()?;
         listener.set_nonblocking(true).ok()?;
-        std::env::set_var("ALPENGLOW_SESSION_CONTROL", &path);
 
         let handle = event_loop.handle();
-        let _ = event_loop.handle().insert_source(
+        let registration = event_loop.handle().insert_source(
             Generic::new(listener, Interest::READ, Mode::Level),
             move |_, listener, _| {
                 // Bound accept work per dispatch; each client gets its own
@@ -1145,6 +1138,8 @@ impl Alpenglowed {
                 Ok(PostAction::Continue)
             },
         );
+        registration.ok()?;
+        std::env::set_var("ALPENGLOW_SESSION_CONTROL", &path);
         Some(path)
     }
 
