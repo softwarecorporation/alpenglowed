@@ -439,6 +439,10 @@ impl CompLayout {
         current: Option<Rect>,
     ) -> WindowEffect {
         use CompLayoutAction::*;
+        if action == BalancePanes {
+            self.master_ratio = 0.5;
+            return WindowEffect::Relayout;
+        }
         self.reveal_focus();
         let id = *focus;
         let fullscreen = id != 0 && !active.contains(&id);
@@ -472,7 +476,7 @@ impl CompLayout {
             SplitRow => self.master_axis_row = true,
             SplitColumn => self.master_axis_row = false,
             FlipAxis => self.master_axis_row = !self.master_axis_row,
-            Reset | BalancePanes => {
+            Reset => {
                 self.master_ratio = 0.5;
                 self.room = Room::Auto;
                 self.room_active = false;
@@ -734,6 +738,9 @@ mod tests {
             desk.apply(ShrinkFocused);
         }
         assert_eq!(desk.rect(99).3, 175);
+        desk.apply(BalancePanes);
+        assert_eq!(desk.rect(99).3, 438);
+        assert!(desk.layout.is_floating(10));
     }
 
     #[test]
@@ -742,6 +749,7 @@ mod tests {
         desk.apply(ScrollViewportRight);
         assert_eq!(desk.focus, 10);
         assert_eq!(desk.rect(10).0, -392);
+        desk.apply(BalancePanes);
         assert_eq!(desk.rect(10).0, -392);
         desk.apply(ScrollViewportRight);
         desk.apply(ScrollViewportRight);
