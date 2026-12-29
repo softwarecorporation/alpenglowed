@@ -5,19 +5,101 @@
 //! surface; pointer motion and buttons go to whatever is under the cursor,
 //! and clicking focuses.
 
+use std::{cell::RefCell, collections::HashSet};
+
 use smithay::{
     backend::input::{
         AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-        KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        KeyState, KeyboardKeyEvent, Keycode, PointerAxisEvent, PointerButtonEvent,
     },
     input::{
-        keyboard::{keysyms, FilterResult},
+        keyboard::{keysyms, FilterResult, ModifiersState},
         pointer::{AxisFrame, ButtonEvent, MotionEvent},
     },
     utils::SERIAL_COUNTER,
 };
 
 use crate::state::{Alpenglowed, CompIpcCommand, CompLayoutAction};
+
+fn shortcut_command(
+    state: KeyState,
+    modifiers: &ModifiersState,
+    sym: u32,
+) -> Option<CompIpcCommand> {
+    if state != KeyState::Pressed
+        || !modifiers.logo
+        || modifiers.ctrl
+        || modifiers.iso_level3_shift
+        || modifiers.iso_level5_shift
+    {
+        return None;
+    }
+    let action = match (sym, modifiers.alt, modifiers.shift) {
+        (keysyms::KEY_space, false, false) => {
+            return Some(CompIpcCommand::DesktopAction("apps".to_string()));
+        }
+        (keysyms::KEY_m | keysyms::KEY_M, false, false) => {
+            return Some(CompIpcCommand::CycleWindowMode);
+        }
+        (keysyms::KEY_q | keysyms::KEY_Q, false, false) => CompLayoutAction::CloseFocused,
+        (keysyms::KEY_v | keysyms::KEY_V, false, false) => CompLayoutAction::ToggleFloat,
+        (keysyms::KEY_r | keysyms::KEY_R, false, false) => CompLayoutAction::CycleColumnWidth,
+        (keysyms::KEY_f | keysyms::KEY_F, false, false) => CompLayoutAction::MaximizeColumn,
+        (keysyms::KEY_f | keysyms::KEY_F, false, true) => CompLayoutAction::ToggleFullscreen,
+        // Logo+Comma belongs to shell settings; consume uses Logo+Shift+Comma (< on US).
+        (keysyms::KEY_comma | keysyms::KEY_less, false, true) => {
+            CompLayoutAction::ConsumeWindowIntoColumn
+        }
+        (keysyms::KEY_period, false, false) => CompLayoutAction::ExpelWindowFromColumn,
+        (keysyms::KEY_h | keysyms::KEY_H | keysyms::KEY_Left, false, false) => {
+            CompLayoutAction::FocusColumnLeft
+        }
+        (keysyms::KEY_h | keysyms::KEY_H | keysyms::KEY_Left, false, true) => {
+            CompLayoutAction::MoveColumnLeft
+        }
+        (keysyms::KEY_l | keysyms::KEY_L | keysyms::KEY_Right, false, false) => {
+            CompLayoutAction::FocusColumnRight
+        }
+        (keysyms::KEY_l | keysyms::KEY_L | keysyms::KEY_Right, false, true) => {
+            CompLayoutAction::MoveColumnRight
+        }
+        // The compositor owns these snap keys, ahead of the shell's nudge bindings.
+        (keysyms::KEY_Left, true, false) => CompLayoutAction::SnapLeftHalf,
+        (keysyms::KEY_Right, true, false) => CompLayoutAction::SnapRightHalf,
+        (keysyms::KEY_Up, false, false) => CompLayoutAction::Maximize,
+        (keysyms::KEY_Down, false, false) => CompLayoutAction::Restore,
+        _ => return None,
+    };
+    Some(CompIpcCommand::Layout(action))
+}
+
+#[derive(Default)]
+struct ShortcutState {
+    suppressed_keys: HashSet<Keycode>,
+}
+
+impl ShortcutState {
+    fn filter(
+        &mut self,
+        keycode: Keycode,
+        state: KeyState,
+        modifiers: &ModifiersState,
+        sym: u32,
+    ) -> FilterResult<Option<CompIpcCommand>> {
+        // Smithay 0.7 forwards releases even when the corresponding press was intercepted.
+        if state == KeyState::Released && self.suppressed_keys.remove(&keycode) {
+            return FilterResult::Intercept(None);
+        }
+        if let Some(command) = shortcut_command(state, modifiers, sym) {
+            self.suppressed_keys.insert(keycode);
+            return FilterResult::Intercept(Some(command));
+        }
+        if self.suppressed_keys.contains(&keycode) {
+            return FilterResult::Intercept(None);
+        }
+        FilterResult::Forward
+    }
+}
 
 impl Alpenglowed {
     #[cfg_attr(not(feature = "winit"), allow(dead_code))]
@@ -30,97 +112,27 @@ impl Alpenglowed {
                 let Some(keyboard) = self.seat.get_keyboard() else {
                     return;
                 };
-                let intercepted = keyboard.input::<CompIpcCommand, _>(
+                let keycode = event.key_code();
+                let intercepted = keyboard.input::<Option<CompIpcCommand>, _>(
                     self,
-                    event.key_code(),
+                    keycode,
                     press_state,
                     serial,
                     time,
-                    |_, modifiers, handle| {
-                        if press_state != KeyState::Pressed || !modifiers.logo {
-                            return FilterResult::Forward;
-                        }
-                        let sym = handle.modified_sym().raw();
-                        match sym {
-                            keysyms::KEY_space => FilterResult::Intercept(
-                                CompIpcCommand::DesktopAction("apps".to_string()),
-                            ),
-                            keysyms::KEY_m | keysyms::KEY_M => {
-                                FilterResult::Intercept(CompIpcCommand::CycleWindowMode)
-                            }
-                            keysyms::KEY_q | keysyms::KEY_Q => FilterResult::Intercept(
-                                CompIpcCommand::Layout(CompLayoutAction::CloseFocused),
-                            ),
-                            keysyms::KEY_v | keysyms::KEY_V => FilterResult::Intercept(
-                                CompIpcCommand::Layout(CompLayoutAction::ToggleFloat),
-                            ),
-                            keysyms::KEY_r | keysyms::KEY_R => FilterResult::Intercept(
-                                CompIpcCommand::Layout(CompLayoutAction::CycleColumnWidth),
-                            ),
-                            keysyms::KEY_f | keysyms::KEY_F => {
-                                let act = if modifiers.shift {
-                                    CompLayoutAction::ToggleFullscreen
-                                } else {
-                                    CompLayoutAction::MaximizeColumn
-                                };
-                                FilterResult::Intercept(CompIpcCommand::Layout(act))
-                            }
-                            keysyms::KEY_comma => FilterResult::Intercept(CompIpcCommand::Layout(
-                                CompLayoutAction::ConsumeWindowIntoColumn,
-                            )),
-                            keysyms::KEY_period => FilterResult::Intercept(CompIpcCommand::Layout(
-                                CompLayoutAction::ExpelWindowFromColumn,
-                            )),
-                            keysyms::KEY_h | keysyms::KEY_H => {
-                                let act = if modifiers.shift {
-                                    CompLayoutAction::MoveColumnLeft
-                                } else {
-                                    CompLayoutAction::FocusColumnLeft
-                                };
-                                FilterResult::Intercept(CompIpcCommand::Layout(act))
-                            }
-                            keysyms::KEY_l | keysyms::KEY_L => {
-                                let act = if modifiers.shift {
-                                    CompLayoutAction::MoveColumnRight
-                                } else {
-                                    CompLayoutAction::FocusColumnRight
-                                };
-                                FilterResult::Intercept(CompIpcCommand::Layout(act))
-                            }
-                            keysyms::KEY_Left => {
-                                let act = if modifiers.shift {
-                                    CompLayoutAction::MoveColumnLeft
-                                } else if modifiers.alt {
-                                    CompLayoutAction::SnapLeftHalf
-                                } else {
-                                    CompLayoutAction::FocusColumnLeft
-                                };
-                                FilterResult::Intercept(CompIpcCommand::Layout(act))
-                            }
-                            keysyms::KEY_Right => {
-                                let act = if modifiers.shift {
-                                    CompLayoutAction::MoveColumnRight
-                                } else if modifiers.alt {
-                                    CompLayoutAction::SnapRightHalf
-                                } else {
-                                    CompLayoutAction::FocusColumnRight
-                                };
-                                FilterResult::Intercept(CompIpcCommand::Layout(act))
-                            }
-                            keysyms::KEY_Up => FilterResult::Intercept(CompIpcCommand::Layout(
-                                CompLayoutAction::Maximize,
-                            )),
-                            keysyms::KEY_Down => FilterResult::Intercept(CompIpcCommand::Layout(
-                                CompLayoutAction::Restore,
-                            )),
-                            _ => FilterResult::Forward,
-                        }
+                    |data, modifiers, handle| {
+                        data.seat
+                            .user_data()
+                            .get_or_insert(|| RefCell::new(ShortcutState::default()))
+                            .borrow_mut()
+                            .filter(keycode, press_state, modifiers, handle.modified_sym().raw())
                     },
                 );
-                if let Some(cmd) = intercepted {
+                if let Some(Some(cmd)) = intercepted {
                     if let Err(error) = self.handle_ipc_command(cmd) {
                         tracing::warn!(%error, "keybinding command failed");
                     }
+                } else if intercepted.is_none() && press_state == KeyState::Pressed {
+                    self.last_press = keyboard.current_focus().map(|surface| (serial, surface));
                 }
             }
             InputEvent::PointerMotionAbsolute { event } => {
@@ -158,8 +170,10 @@ impl Alpenglowed {
                     };
                     let position = pointer.current_location();
                     if let Some((surface, _)) = self.surface_under(position) {
-                        if let Some(keyboard) = self.seat.get_keyboard() {
-                            keyboard.set_focus(self, Some(surface), serial);
+                        if self.can_focus_surface(&surface) {
+                            if let Some(keyboard) = self.seat.get_keyboard() {
+                                keyboard.set_focus(self, Some(surface), serial);
+                            }
                         }
                     }
                 }
@@ -167,6 +181,9 @@ impl Alpenglowed {
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
+                if state == ButtonState::Pressed {
+                    self.last_press = pointer.current_focus().map(|surface| (serial, surface));
+                }
                 pointer.button(
                     self,
                     &ButtonEvent {
@@ -192,6 +209,174 @@ impl Alpenglowed {
                 pointer.frame(self);
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use CompIpcCommand::{CycleWindowMode, DesktopAction, Layout};
+    use CompLayoutAction::*;
+
+    #[test]
+    fn intercepted_key_release_stays_suppressed_after_modifiers_change() {
+        let mut shortcuts = ShortcutState::default();
+        let keycode = Keycode::from(55_u32);
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        let plain = ModifiersState::default();
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Pressed, &logo, keysyms::KEY_v),
+            FilterResult::Intercept(Some(Layout(ToggleFloat)))
+        ));
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Pressed, &plain, keysyms::KEY_v),
+            FilterResult::Intercept(None)
+        ));
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Released, &plain, keysyms::KEY_V),
+            FilterResult::Intercept(None)
+        ));
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Pressed, &plain, keysyms::KEY_v),
+            FilterResult::Forward
+        ));
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Released, &plain, keysyms::KEY_v),
+            FilterResult::Forward
+        ));
+    }
+
+    #[test]
+    fn forwarded_key_release_is_not_suppressed_when_logo_is_pressed_later() {
+        let mut shortcuts = ShortcutState::default();
+        let keycode = Keycode::from(55_u32);
+        let plain = ModifiersState::default();
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Pressed, &plain, keysyms::KEY_v),
+            FilterResult::Forward
+        ));
+        assert!(matches!(
+            shortcuts.filter(keycode, KeyState::Released, &logo, keysyms::KEY_v),
+            FilterResult::Forward
+        ));
+    }
+
+    #[test]
+    fn plain_shortcuts_reject_extra_modifiers_and_releases() {
+        let bindings = [
+            (keysyms::KEY_space, DesktopAction("apps".into())),
+            (keysyms::KEY_m, CycleWindowMode),
+            (keysyms::KEY_q, Layout(CloseFocused)),
+            (keysyms::KEY_v, Layout(ToggleFloat)),
+            (keysyms::KEY_r, Layout(CycleColumnWidth)),
+            (keysyms::KEY_period, Layout(ExpelWindowFromColumn)),
+            (keysyms::KEY_Up, Layout(Maximize)),
+            (keysyms::KEY_Down, Layout(Restore)),
+        ];
+        for (sym, command) in bindings {
+            for mask in 0..64 {
+                let modifiers = ModifiersState {
+                    logo: mask & 1 != 0,
+                    ctrl: mask & 2 != 0,
+                    alt: mask & 4 != 0,
+                    shift: mask & 8 != 0,
+                    iso_level3_shift: mask & 16 != 0,
+                    iso_level5_shift: mask & 32 != 0,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    shortcut_command(KeyState::Pressed, &modifiers, sym),
+                    (mask == 1).then(|| command.clone()),
+                    "sym={sym:#x}, mask={mask}"
+                );
+                assert_eq!(shortcut_command(KeyState::Released, &modifiers, sym), None);
+            }
+        }
+    }
+
+    #[test]
+    fn column_and_snap_shortcuts_require_their_exact_modifiers() {
+        for (sym, shift, alt, action) in [
+            (keysyms::KEY_h, false, false, FocusColumnLeft),
+            (keysyms::KEY_l, false, false, FocusColumnRight),
+            (keysyms::KEY_Left, false, false, FocusColumnLeft),
+            (keysyms::KEY_Right, false, false, FocusColumnRight),
+            (keysyms::KEY_H, true, false, MoveColumnLeft),
+            (keysyms::KEY_L, true, false, MoveColumnRight),
+            (keysyms::KEY_Left, true, false, MoveColumnLeft),
+            (keysyms::KEY_Right, true, false, MoveColumnRight),
+            (keysyms::KEY_Left, false, true, SnapLeftHalf),
+            (keysyms::KEY_Right, false, true, SnapRightHalf),
+            (keysyms::KEY_f, false, false, MaximizeColumn),
+            (keysyms::KEY_F, true, false, ToggleFullscreen),
+            (keysyms::KEY_less, true, false, ConsumeWindowIntoColumn),
+            (keysyms::KEY_comma, true, false, ConsumeWindowIntoColumn),
+        ] {
+            let modifiers = ModifiersState {
+                logo: true,
+                shift,
+                alt,
+                ..Default::default()
+            };
+            assert_eq!(
+                shortcut_command(KeyState::Pressed, &modifiers, sym),
+                Some(Layout(action))
+            );
+            let with_ctrl = ModifiersState {
+                ctrl: true,
+                ..modifiers
+            };
+            assert_eq!(shortcut_command(KeyState::Pressed, &with_ctrl, sym), None);
+        }
+    }
+
+    #[test]
+    fn shell_settings_and_alt_bindings_are_forwarded() {
+        let logo = ModifiersState {
+            logo: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            shortcut_command(KeyState::Pressed, &logo, keysyms::KEY_comma),
+            None
+        );
+        for sym in [
+            keysyms::KEY_v,
+            keysyms::KEY_V,
+            keysyms::KEY_h,
+            keysyms::KEY_H,
+            keysyms::KEY_r,
+            keysyms::KEY_R,
+            keysyms::KEY_l,
+            keysyms::KEY_f,
+            keysyms::KEY_m,
+            keysyms::KEY_Up,
+            keysyms::KEY_Down,
+        ] {
+            for shift in [false, true] {
+                let modifiers = ModifiersState {
+                    alt: true,
+                    shift,
+                    ..logo
+                };
+                assert_eq!(shortcut_command(KeyState::Pressed, &modifiers, sym), None);
+            }
+        }
+        for sym in [keysyms::KEY_Left, keysyms::KEY_Right, keysyms::KEY_less] {
+            let modifiers = ModifiersState {
+                alt: true,
+                shift: true,
+                ..logo
+            };
+            assert_eq!(shortcut_command(KeyState::Pressed, &modifiers, sym), None);
         }
     }
 }

@@ -424,13 +424,12 @@ impl RoomLayoutKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WindowCycleRecord {
-    pub window_id: usize,
-    pub last_action: LayoutAction,
-    pub step: usize,
-    pub restore_floating: bool,
-    pub restore_rect: (f32, f32, f32, f32),
+#[derive(Debug, Clone)]
+struct WindowCycleRecord {
+    last_action: LayoutAction,
+    step: usize,
+    restore_floating: bool,
+    restore_rect: (f32, f32, f32, f32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,16 +438,17 @@ pub struct NiriColumn {
     pub window_ids: Vec<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct WindowGeometry {
-    pub id: usize,
-    pub title: String,
-    pub focused: bool,
-    pub floating: bool,
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
+impl NiriColumn {
+    fn tiled_windows<'a>(&'a self, root: &'a Node) -> impl Iterator<Item = &'a WindowNode> {
+        self.window_ids
+            .iter()
+            .filter_map(move |&id| find(root, id))
+            .filter(|window| !window.floating)
+    }
+
+    fn pixel_width(&self, inner_width: f32) -> f32 {
+        (inner_width * self.width.fraction()).round().max(100.0)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -458,10 +458,10 @@ pub struct LayoutState {
     next_id: usize,
     workarea_width: f32,
     workarea_height: f32,
+    gap: f32,
     columns: Vec<NiriColumn>,
     viewport_x: f32,
     room_layout: RoomLayoutKind,
-    cycle_memory: Option<WindowCycleRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -470,7 +470,7 @@ pub enum LayoutView {
     Container(LayoutContainerView),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LayoutWindowView {
     pub id: usize,
     pub title: String,
@@ -507,6 +507,7 @@ struct WindowNode {
     title: String,
     detail: String,
     floating: bool,
+    cycle_memory: Option<WindowCycleRecord>,
     x: f32,
     y: f32,
     width: f32,
@@ -547,6 +548,7 @@ impl LayoutState {
                                         title: "Workspace".to_string(),
                                         detail: "Ready".to_string(),
                                         floating: false,
+                                        cycle_memory: None,
                                         x: 72.,
                                         y: 72.,
                                         width: 420.,
@@ -560,6 +562,7 @@ impl LayoutState {
                                         title: "Shell".to_string(),
                                         detail: "Ready".to_string(),
                                         floating: false,
+                                        cycle_memory: None,
                                         x: 112.,
                                         y: 112.,
                                         width: 420.,
@@ -576,6 +579,7 @@ impl LayoutState {
                             title: "Scratch".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 100.,
                             y: 100.,
                             width: 420.,
@@ -589,6 +593,7 @@ impl LayoutState {
                             title: "Inspector".to_string(),
                             detail: "Ready".to_string(),
                             floating: true,
+                            cycle_memory: None,
                             x: 920.,
                             y: 120.,
                             width: 380.,
@@ -601,6 +606,7 @@ impl LayoutState {
             next_id: 5,
             workarea_width: 1440.0,
             workarea_height: 900.0,
+            gap: 8.0,
             columns: vec![
                 NiriColumn {
                     width: ColumnWidth::OneHalf,
@@ -613,7 +619,6 @@ impl LayoutState {
             ],
             viewport_x: 0.0,
             room_layout: RoomLayoutKind::Auto,
-            cycle_memory: None,
         }
     }
 
@@ -629,6 +634,7 @@ impl LayoutState {
                             title: "Workspace".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 72.,
                             y: 72.,
                             width: 420.,
@@ -642,6 +648,7 @@ impl LayoutState {
                             title: "Scratch".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 100.,
                             y: 100.,
                             width: 420.,
@@ -654,6 +661,7 @@ impl LayoutState {
             next_id: 3,
             workarea_width: 1440.0,
             workarea_height: 900.0,
+            gap: 8.0,
             columns: vec![
                 NiriColumn {
                     width: ColumnWidth::OneHalf,
@@ -666,32 +674,41 @@ impl LayoutState {
             ],
             viewport_x: 0.0,
             room_layout: RoomLayoutKind::Auto,
-            cycle_memory: None,
         }
     }
 
     pub fn set_workarea(&mut self, width: f32, height: f32) {
-        self.workarea_width = width.max(320.0);
-        self.workarea_height = height.max(240.0);
-        self.ensure_focused_column_visible(8.0);
+        let size = (width.max(320.0), height.max(240.0));
+        // A repaint at the same size must not undo manual strip scrolling.
+        if (self.workarea_width, self.workarea_height) == size {
+            return;
+        }
+        (self.workarea_width, self.workarea_height) = size;
+        self.ensure_focused_column_visible(self.gap);
     }
 
-    pub fn workarea(&self) -> (f32, f32) {
-        (self.workarea_width, self.workarea_height)
+    #[cfg(test)]
+    pub fn set_gap(&mut self, gap: f32) {
+        self.gap = gap.max(0.0);
+        self.ensure_focused_column_visible(self.gap);
     }
 
+    #[cfg(test)]
     pub fn niri_columns(&self) -> &[NiriColumn] {
         &self.columns
     }
 
+    #[cfg(test)]
     pub fn viewport_x(&self) -> f32 {
         self.viewport_x
     }
 
+    #[cfg(test)]
     pub fn room_layout(&self) -> RoomLayoutKind {
         self.room_layout
     }
 
+    #[cfg(test)]
     pub fn focused_column_width(&self) -> ColumnWidth {
         self.columns
             .iter()
@@ -700,28 +717,19 @@ impl LayoutState {
             .unwrap_or(ColumnWidth::OneHalf)
     }
 
-    pub fn niri_summary(&self) -> String {
-        let col_count = self.columns.len();
-        let active_col = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let width_label = self.focused_column_width().label();
-        let room_label = self.room_layout().label();
-        format!(
-            "{col_count} cols • col {active_col}/{col_count} ({width_label}) • room {room_label} • pan {:.0}px",
-            self.viewport_x()
-        )
-    }
-
     pub fn apply(&mut self, action: &LayoutAction) {
         match action {
             LayoutAction::SplitRow => self.split(Axis::Row),
             LayoutAction::SplitColumn => self.split(Axis::Column),
             LayoutAction::FlipAxis => flip_axes(&mut self.root),
-            LayoutAction::Reset => *self = Self::seed(),
+            LayoutAction::Reset => {
+                *self = Self {
+                    workarea_width: self.workarea_width,
+                    workarea_height: self.workarea_height,
+                    gap: self.gap,
+                    ..Self::seed()
+                };
+            }
             LayoutAction::NudgeLeft => self.nudge_focused(-24., 0.),
             LayoutAction::NudgeRight => self.nudge_focused(24., 0.),
             LayoutAction::NudgeUp => self.nudge_focused(0., -24.),
@@ -780,10 +788,10 @@ impl LayoutState {
             LayoutAction::ToggleFullscreen => self.toggle_fullscreen_focused(),
             LayoutAction::NextDisplay => self.move_display_focused("Next Display"),
             LayoutAction::PreviousDisplay => self.move_display_focused("Previous Display"),
-            LayoutAction::FocusColumnLeft => self.focus_column_left(),
-            LayoutAction::FocusColumnRight => self.focus_column_right(),
-            LayoutAction::MoveColumnLeft => self.move_column_left(),
-            LayoutAction::MoveColumnRight => self.move_column_right(),
+            LayoutAction::FocusColumnLeft => self.focus_column(false),
+            LayoutAction::FocusColumnRight => self.focus_column(true),
+            LayoutAction::MoveColumnLeft => self.move_column(false),
+            LayoutAction::MoveColumnRight => self.move_column(true),
             LayoutAction::CycleColumnWidth => self.cycle_column_width(),
             LayoutAction::MaximizeColumn => self.maximize_column(),
             LayoutAction::ConsumeWindowIntoColumn => self.consume_window_into_column(),
@@ -800,9 +808,15 @@ impl LayoutState {
             LayoutAction::EnterRoomGrid => self.apply_room_layout(RoomLayoutKind::Grid),
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        if !matches!(
+            action,
+            LayoutAction::ScrollViewportLeft | LayoutAction::ScrollViewportRight
+        ) {
+            self.ensure_focused_column_visible(self.gap);
+        }
     }
 
+    #[cfg(test)]
     pub fn focused_id(&self) -> usize {
         self.focused
     }
@@ -848,9 +862,10 @@ impl LayoutState {
             balance_panes(&mut self.root);
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
     }
 
+    #[cfg(any(feature = "compositor", test))]
     pub fn split_next(&mut self, title: String) -> usize {
         if self.find(self.focused).is_none() {
             self.focus_first();
@@ -861,7 +876,7 @@ impl LayoutState {
             self.next_id += 1;
             self.focused = new_id;
             self.sync_niri_columns();
-            self.ensure_focused_column_visible(8.0);
+            self.ensure_focused_column_visible(self.gap);
         }
         self.focused
     }
@@ -883,96 +898,75 @@ impl LayoutState {
             self.focused = fallback;
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
         true
     }
 
-    pub fn compute_geometries(&self, mode: &WindowMode, gap: f32) -> Vec<WindowGeometry> {
+    pub fn compute_geometries(&self, mode: &WindowMode) -> Vec<LayoutWindowView> {
         let w = self.workarea_width.max(320.0);
         let h = self.workarea_height.max(240.0);
-        let pad = gap.max(0.0);
+        let pad = self.gap;
         let inner_x = pad;
         let inner_y = pad;
         let inner_w = (w - pad * 2.0).max(100.0);
         let inner_h = (h - pad * 2.0).max(100.0);
 
         match mode {
-            WindowMode::Monocle => {
-                let mut out = Vec::new();
-                for win in self.windows() {
-                    out.push(WindowGeometry {
-                        id: win.id,
-                        title: win.title,
-                        focused: win.focused,
-                        floating: false,
-                        x: inner_x,
-                        y: inner_y,
-                        width: inner_w,
-                        height: inner_h,
-                    });
-                }
-                out
-            }
+            WindowMode::Monocle => self
+                .windows()
+                .into_iter()
+                .map(|win| LayoutWindowView {
+                    floating: false,
+                    x: inner_x,
+                    y: inner_y,
+                    width: inner_w,
+                    height: inner_h,
+                    ..win
+                })
+                .collect(),
             WindowMode::Floating | WindowMode::Stack | WindowMode::Center => self
                 .windows()
                 .into_iter()
-                .map(|win| WindowGeometry {
-                    id: win.id,
-                    title: win.title,
-                    focused: win.focused,
+                .map(|win| LayoutWindowView {
                     floating: true,
-                    x: win.x,
-                    y: win.y,
-                    width: win.width,
-                    height: win.height,
+                    ..win
                 })
                 .collect(),
             WindowMode::NiriStrip => {
                 let mut out = Vec::new();
                 let mut cursor_x = inner_x;
                 for col in &self.columns {
-                    if col.window_ids.is_empty() {
+                    let windows: Vec<_> = col.tiled_windows(&self.root).collect();
+                    if windows.is_empty() {
                         continue;
                     }
-                    let col_w = (inner_w * col.width.fraction()).round().max(100.0);
+                    let col_w = col.pixel_width(inner_w);
                     let screen_x = (cursor_x - self.viewport_x).round();
-                    let k = col.window_ids.len();
+                    let k = windows.len();
                     let total_v_gap = pad * (k.saturating_sub(1) as f32);
                     let cell_h = ((inner_h - total_v_gap) / (k as f32)).round().max(60.0);
-                    for (row_idx, &win_id) in col.window_ids.iter().enumerate() {
-                        if let Some(win) = self.find(win_id) {
-                            let win_y = (inner_y + (row_idx as f32) * (cell_h + pad)).round();
-                            let win_h = if row_idx + 1 == k {
-                                (inner_y + inner_h - win_y).round().max(60.0)
-                            } else {
-                                cell_h
-                            };
-                            out.push(WindowGeometry {
-                                id: win.id,
-                                title: win.title.clone(),
-                                focused: win.id == self.focused,
-                                floating: false,
-                                x: screen_x,
-                                y: win_y,
-                                width: col_w,
-                                height: win_h,
-                            });
-                        }
+                    for (row_idx, win) in windows.into_iter().enumerate() {
+                        let win_y = (inner_y + (row_idx as f32) * (cell_h + pad)).round();
+                        let win_h = if row_idx + 1 == k {
+                            (inner_y + inner_h - win_y).round().max(60.0)
+                        } else {
+                            cell_h
+                        };
+                        out.push(LayoutWindowView {
+                            id: win.id,
+                            title: win.title.clone(),
+                            detail: win.detail.clone(),
+                            focused: win.id == self.focused,
+                            floating: false,
+                            x: screen_x,
+                            y: win_y,
+                            width: col_w,
+                            height: win_h,
+                        });
                     }
                     cursor_x += col_w + pad;
                 }
-                for win in self.view().floating_windows() {
-                    out.push(WindowGeometry {
-                        id: win.id,
-                        title: win.title,
-                        focused: win.focused,
-                        floating: true,
-                        x: win.x,
-                        y: win.y,
-                        width: win.width,
-                        height: win.height,
-                    });
-                }
+                out.extend(self.view().floating_windows());
                 out
             }
             WindowMode::Tiling | WindowMode::Grid => {
@@ -983,18 +977,7 @@ impl LayoutState {
                         &tiled, inner_x, inner_y, inner_w, inner_h, pad, &mut out,
                     );
                 }
-                for win in view.floating_windows() {
-                    out.push(WindowGeometry {
-                        id: win.id,
-                        title: win.title,
-                        focused: win.focused,
-                        floating: true,
-                        x: win.x,
-                        y: win.y,
-                        width: win.width,
-                        height: win.height,
-                    });
-                }
+                out.extend(view.floating_windows());
                 out
             }
         }
@@ -1005,7 +988,7 @@ impl LayoutState {
             window.floating = floating;
         }
         self.sync_niri_columns();
-        self.ensure_focused_column_visible(8.0);
+        self.ensure_focused_column_visible(self.gap);
     }
 
     pub fn set_focused_window_content(
@@ -1022,7 +1005,7 @@ impl LayoutState {
     pub fn focus_window(&mut self, id: usize) {
         if self.find(id).is_some() {
             self.focused = id;
-            self.ensure_focused_column_visible(8.0);
+            self.ensure_focused_column_visible(self.gap);
         }
     }
 
@@ -1039,18 +1022,16 @@ impl LayoutState {
     fn sync_niri_columns(&mut self) {
         let mut windows = Vec::new();
         self.collect(&self.root, &mut windows);
-        let tiled_ids: Vec<usize> = windows
-            .into_iter()
-            .filter(|w| !w.floating)
-            .map(|w| w.id)
-            .collect();
 
+        // A float keeps its slot in the stack. Only a closed window loses it.
         for col in &mut self.columns {
-            col.window_ids.retain(|id| tiled_ids.contains(id));
+            col.window_ids
+                .retain(|&id| windows.iter().any(|w| w.id == id));
         }
         self.columns.retain(|col| !col.window_ids.is_empty());
 
-        for id in tiled_ids {
+        for window in windows.into_iter().filter(|w| !w.floating) {
+            let id = window.id;
             if !self.columns.iter().any(|c| c.window_ids.contains(&id)) {
                 self.columns.push(NiriColumn {
                     width: ColumnWidth::OneHalf,
@@ -1060,24 +1041,45 @@ impl LayoutState {
         }
     }
 
+    fn focused_column_index(&self) -> Option<usize> {
+        if self.find(self.focused)?.floating {
+            return None;
+        }
+        self.columns
+            .iter()
+            .position(|col| col.window_ids.contains(&self.focused))
+    }
+
+    // Keep the saved column index and the first tiled pane's identity for column actions.
+    fn active_columns(&self) -> impl DoubleEndedIterator<Item = (usize, usize)> + '_ {
+        self.columns.iter().enumerate().filter_map(|(index, col)| {
+            let first = col.tiled_windows(&self.root).next()?;
+            Some((index, first.id))
+        })
+    }
+
+    fn niri_bounds(&self, inner_w: f32) -> (f32, Option<(f32, f32)>) {
+        let focused = self.focused_column_index();
+        let mut strip_width = 0.0;
+        let mut focused_span = None;
+        for (index, _) in self.active_columns() {
+            if strip_width > 0.0 {
+                strip_width += self.gap;
+            }
+            let width = self.columns[index].pixel_width(inner_w);
+            if Some(index) == focused {
+                focused_span = Some((strip_width, width));
+            }
+            strip_width += width;
+        }
+        (strip_width, focused_span)
+    }
+
     fn ensure_focused_column_visible(&mut self, gap: f32) {
         let w = self.workarea_width.max(320.0);
         let pad = gap.max(0.0);
         let inner_w = (w - pad * 2.0).max(100.0);
-
-        let mut cursor_x = 0.0f32;
-        let mut focused_span = None;
-        for (idx, col) in self.columns.iter().enumerate() {
-            let col_w = (inner_w * col.width.fraction()).round().max(100.0);
-            if col.window_ids.contains(&self.focused) {
-                focused_span = Some((cursor_x, col_w));
-            }
-            cursor_x += col_w;
-            if idx + 1 < self.columns.len() {
-                cursor_x += pad;
-            }
-        }
-        let strip_width = cursor_x;
+        let (strip_width, focused_span) = self.niri_bounds(inner_w);
         if let Some((col_x, col_w)) = focused_span {
             if col_x < self.viewport_x {
                 self.viewport_x = col_x;
@@ -1089,69 +1091,35 @@ impl LayoutState {
         self.viewport_x = self.viewport_x.clamp(0.0, max_scroll);
     }
 
-    fn focus_column_left(&mut self) {
-        self.sync_niri_columns();
-        if let Some(col_idx) = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-        {
-            if col_idx > 0 {
-                if let Some(&first_id) = self.columns[col_idx - 1].window_ids.first() {
-                    self.focused = first_id;
-                }
-            }
+    fn adjacent_column(&self, index: usize, right: bool) -> Option<(usize, usize)> {
+        if right {
+            self.active_columns().find(|&(i, _)| i > index)
+        } else {
+            self.active_columns().rfind(|&(i, _)| i < index)
         }
     }
 
-    fn focus_column_right(&mut self) {
-        self.sync_niri_columns();
-        if let Some(col_idx) = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-        {
-            if col_idx + 1 < self.columns.len() {
-                if let Some(&first_id) = self.columns[col_idx + 1].window_ids.first() {
-                    self.focused = first_id;
-                }
-            }
+    fn focus_column(&mut self, right: bool) {
+        let Some(index) = self.focused_column_index() else {
+            return;
+        };
+        if let Some((_, id)) = self.adjacent_column(index, right) {
+            self.focused = id;
         }
     }
 
-    fn move_column_left(&mut self) {
-        self.sync_niri_columns();
-        if let Some(col_idx) = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-        {
-            if col_idx > 0 {
-                self.columns.swap(col_idx, col_idx - 1);
-            }
-        }
-    }
-
-    fn move_column_right(&mut self) {
-        self.sync_niri_columns();
-        if let Some(col_idx) = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-        {
-            if col_idx + 1 < self.columns.len() {
-                self.columns.swap(col_idx, col_idx + 1);
-            }
+    fn move_column(&mut self, right: bool) {
+        let Some(index) = self.focused_column_index() else {
+            return;
+        };
+        if let Some((target, _)) = self.adjacent_column(index, right) {
+            self.columns.swap(index, target);
         }
     }
 
     fn cycle_column_width(&mut self) {
-        self.sync_niri_columns();
-        if let Some(col) = self
-            .columns
-            .iter_mut()
-            .find(|c| c.window_ids.contains(&self.focused))
-        {
+        if let Some(index) = self.focused_column_index() {
+            let col = &mut self.columns[index];
             col.width = col.width.next();
             let width_label = col.width.label();
             if let Some(win) = find_mut(&mut self.root, self.focused) {
@@ -1161,12 +1129,8 @@ impl LayoutState {
     }
 
     fn maximize_column(&mut self) {
-        self.sync_niri_columns();
-        if let Some(col) = self
-            .columns
-            .iter_mut()
-            .find(|c| c.window_ids.contains(&self.focused))
-        {
+        if let Some(index) = self.focused_column_index() {
+            let col = &mut self.columns[index];
             col.width = if col.width == ColumnWidth::Full {
                 ColumnWidth::OneHalf
             } else {
@@ -1180,42 +1144,27 @@ impl LayoutState {
     }
 
     fn consume_window_into_column(&mut self) {
-        self.sync_niri_columns();
-        let Some(col_idx) = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-        else {
+        let Some(col_idx) = self.focused_column_index() else {
             return;
         };
-        let donor_idx = if col_idx + 1 < self.columns.len() {
-            Some(col_idx + 1)
-        } else if col_idx > 0 {
-            Some(col_idx - 1)
-        } else {
-            None
-        };
-        if let Some(donor) = donor_idx {
-            if !self.columns[donor].window_ids.is_empty() {
-                let win_id = self.columns[donor].window_ids.remove(0);
-                self.columns[col_idx].window_ids.push(win_id);
-                if self.columns[donor].window_ids.is_empty() {
-                    self.columns.remove(donor);
-                }
-            }
+        if let Some((donor, win_id)) = self
+            .adjacent_column(col_idx, true)
+            .or_else(|| self.adjacent_column(col_idx, false))
+        {
+            self.columns[donor].window_ids.retain(|&id| id != win_id);
+            self.columns[col_idx].window_ids.push(win_id);
         }
     }
 
     fn expel_window_from_column(&mut self) {
-        self.sync_niri_columns();
-        let Some(col_idx) = self
-            .columns
-            .iter()
-            .position(|c| c.window_ids.contains(&self.focused))
-        else {
+        let Some(col_idx) = self.focused_column_index() else {
             return;
         };
-        if self.columns[col_idx].window_ids.len() < 2 {
+        if self.columns[col_idx]
+            .tiled_windows(&self.root)
+            .nth(1)
+            .is_none()
+        {
             return;
         }
         let col_width = self.columns[col_idx].width;
@@ -1234,15 +1183,9 @@ impl LayoutState {
     fn scroll_viewport(&mut self, dir: f32) {
         let step = (self.workarea_width.max(320.0) * 0.35).round();
         let w = self.workarea_width.max(320.0);
-        let pad = 8.0f32;
+        let pad = self.gap;
         let inner_w = (w - pad * 2.0).max(100.0);
-        let mut strip_w = 0.0f32;
-        for (idx, col) in self.columns.iter().enumerate() {
-            strip_w += (inner_w * col.width.fraction()).round().max(100.0);
-            if idx + 1 < self.columns.len() {
-                strip_w += pad;
-            }
-        }
+        let (strip_w, _) = self.niri_bounds(inner_w);
         let max_scroll = (strip_w - inner_w).max(0.0);
         self.viewport_x = (self.viewport_x + dir * step).clamp(0.0, max_scroll);
     }
@@ -1316,27 +1259,24 @@ impl LayoutState {
     }
 
     fn capture_restore_point(&mut self, action: LayoutAction) -> usize {
-        let focused = self.focused;
-        if let Some(mem) = &mut self.cycle_memory {
-            if mem.window_id == focused {
-                if mem.last_action == action {
-                    mem.step = (mem.step + 1) % 3;
-                } else {
-                    mem.last_action = action;
-                    mem.step = 0;
-                }
-                return mem.step;
+        let Some(window) = find_mut(&mut self.root, self.focused) else {
+            return 0;
+        };
+        if let Some(mem) = &mut window.cycle_memory {
+            if mem.last_action == action {
+                mem.step = (mem.step + 1) % 3;
+            } else {
+                mem.last_action = action;
+                mem.step = 0;
             }
+            return mem.step;
         }
-        if let Some(window) = find_mut(&mut self.root, focused) {
-            self.cycle_memory = Some(WindowCycleRecord {
-                window_id: focused,
-                last_action: action,
-                step: 0,
-                restore_floating: window.floating,
-                restore_rect: (window.x, window.y, window.width, window.height),
-            });
-        }
+        window.cycle_memory = Some(WindowCycleRecord {
+            last_action: action,
+            step: 0,
+            restore_floating: window.floating,
+            restore_rect: (window.x, window.y, window.width, window.height),
+        });
         0
     }
 
@@ -1381,13 +1321,8 @@ impl LayoutState {
     }
 
     fn restore_focused(&mut self) {
-        let focused = self.focused;
-        let saved = self
-            .cycle_memory
-            .take()
-            .filter(|mem| mem.window_id == focused);
-        if let Some(window) = find_mut(&mut self.root, focused) {
-            if let Some(rec) = saved {
+        if let Some(window) = find_mut(&mut self.root, self.focused) {
+            if let Some(rec) = window.cycle_memory.take() {
                 window.floating = rec.restore_floating;
                 window.x = rec.restore_rect.0;
                 window.y = rec.restore_rect.1;
@@ -1460,10 +1395,9 @@ impl LayoutState {
                     }
                 }
                 RoomLayoutKind::Columns => {
-                    let cols = n.clamp(1, 4) as f32;
-                    let col_w = (w / cols).round();
-                    let col_idx = (idx.min(3)) as f32;
-                    (col_idx * col_w, 0.0, col_w, h)
+                    let left = (w * idx as f32 / n as f32).round();
+                    let right = (w * (idx + 1) as f32 / n as f32).round();
+                    (left, 0.0, right - left, h)
                 }
                 RoomLayoutKind::Grid => {
                     let cols = ((n as f32).sqrt().ceil() as usize).max(1);
@@ -1582,7 +1516,7 @@ impl LayoutState {
         resize_focused(&mut self.root, self.focused, delta);
     }
 
-    fn collect<'a>(&'a self, node: &'a Node, windows: &mut Vec<&'a WindowNode>) {
+    fn collect<'a>(&self, node: &'a Node, windows: &mut Vec<&'a WindowNode>) {
         let _ = self;
         match node {
             Node::Window(window) => windows.push(window),
@@ -1714,19 +1648,17 @@ fn compute_tiled_geometries(
     width: f32,
     height: f32,
     gap: f32,
-    out: &mut Vec<WindowGeometry>,
+    out: &mut Vec<LayoutWindowView>,
 ) {
     match view {
         LayoutView::Window(win) => {
-            out.push(WindowGeometry {
-                id: win.id,
-                title: win.title.clone(),
-                focused: win.focused,
+            out.push(LayoutWindowView {
                 floating: false,
                 x: x.round(),
                 y: y.round(),
                 width: width.round().max(60.0),
                 height: height.round().max(60.0),
+                ..win.clone()
             });
         }
         LayoutView::Container(container) => {
@@ -1831,6 +1763,7 @@ fn split_window(node: &mut Node, id: usize, axis: Axis, new_id: usize, title: St
                             title,
                             detail: "Ready".to_string(),
                             floating: false,
+                            cycle_memory: None,
                             x: 72. + new_id as f32 * 20.,
                             y: 72. + new_id as f32 * 20.,
                             width: 420.,
@@ -2058,6 +1991,19 @@ mod tests {
         assert_eq!(layout.summary(), "2 tiled 0 floating");
         assert_eq!(layout.axis(), "row");
         assert_eq!(layout.focused_title(), "Workspace");
+    }
+
+    #[test]
+    fn reset_should_keep_the_desktop_workarea_for_snapping() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1000.0, 600.0);
+        layout.apply(&LayoutAction::Reset);
+        layout.apply(&LayoutAction::SnapRightHalf);
+        let win = layout.focused_window().unwrap();
+        assert_eq!(
+            (win.x, win.y, win.width, win.height),
+            (500.0, 0.0, 500.0, 600.0)
+        );
     }
 
     #[test]
@@ -2382,6 +2328,23 @@ mod tests {
     }
 
     #[test]
+    fn niri_window_mode_is_available_to_layout_and_serializes_for_ipc() {
+        assert!(WindowMode::all().contains(&WindowMode::NiriStrip));
+        assert_eq!(WindowMode::from_label("niri"), Some(WindowMode::NiriStrip));
+        assert_eq!(
+            WindowMode::from_label("niri_strip"),
+            Some(WindowMode::NiriStrip)
+        );
+        assert_eq!(
+            serde_json::to_string(&WindowMode::NiriStrip).unwrap(),
+            "\"niri_strip\""
+        );
+        let mut layout = LayoutState::new();
+        layout.set_window_mode(&WindowMode::NiriStrip);
+        assert_eq!(layout.compute_geometries(&WindowMode::NiriStrip).len(), 2);
+    }
+
+    #[test]
     fn layout_action_from_label_should_roundtrip() {
         for action in LayoutAction::all() {
             assert_eq!(
@@ -2472,14 +2435,16 @@ mod tests {
         layout.set_workarea(1000.0, 600.0);
         layout.apply(&LayoutAction::BalancePanes);
 
-        let tiled = layout.compute_geometries(&WindowMode::Tiling, 0.0);
+        layout.set_gap(0.0);
+        let tiled = layout.compute_geometries(&WindowMode::Tiling);
         assert_eq!(tiled.len(), 2);
         assert_eq!(tiled[0].x, 0.0);
         assert_eq!(tiled[0].width, 500.0);
         assert_eq!(tiled[1].x, 500.0);
         assert_eq!(tiled[1].width, 500.0);
 
-        let monocle = layout.compute_geometries(&WindowMode::Monocle, 10.0);
+        layout.set_gap(10.0);
+        let monocle = layout.compute_geometries(&WindowMode::Monocle);
         assert_eq!(monocle.len(), 2);
         for geo in &monocle {
             assert_eq!(
@@ -2488,15 +2453,136 @@ mod tests {
             );
         }
 
-        let floating = layout.compute_geometries(&WindowMode::Floating, 0.0);
+        layout.set_gap(0.0);
+        let floating = layout.compute_geometries(&WindowMode::Floating);
         assert_eq!(floating.len(), 2);
         assert!(floating.iter().all(|g| g.floating));
+    }
+
+    #[test]
+    fn niri_strip_should_render_pane_content_in_column_order_below_floats() {
+        let mut layout = LayoutState::demo();
+        layout.set_window_mode(&WindowMode::NiriStrip);
+        layout.set_window_floating(4, true);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::MoveColumnLeft);
+        layout.set_focused_window_content("Terminal", "pwd");
+
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(
+            panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+            [2, 1, 3, 4]
+        );
+        assert!(panes[0].focused && !panes[0].floating);
+        assert_eq!(panes[0].detail, "pwd");
+        assert_eq!(&panes[3..], layout.view().floating_windows());
+    }
+
+    #[test]
+    fn niri_float_should_collapse_then_restore_the_original_column() {
+        let mut layout = LayoutState::new();
+        layout.set_window_mode(&WindowMode::NiriStrip);
+        layout.set_workarea(1220.0, 820.0);
+        layout.set_gap(10.0);
+        layout.apply(&LayoutAction::CycleColumnWidth);
+        layout.set_focused_window_content("Terminal", "pwd");
+        let before = layout.compute_geometries(&WindowMode::NiriStrip);
+
+        layout.apply(&LayoutAction::ToggleFloat);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(panes.len(), 2);
+        assert_eq!((panes[0].id, panes[0].x, panes[0].width), (2, 10.0, 600.0));
+        assert!(panes[1].floating && panes[1].focused && panes[1].id == 1);
+        assert_eq!(layout.viewport_x(), 0.0);
+
+        layout.apply(&LayoutAction::CycleColumnWidth);
+        layout.apply(&LayoutAction::MoveColumnRight);
+        layout.apply(&LayoutAction::ToggleFloat);
+        assert_eq!(layout.compute_geometries(&WindowMode::NiriStrip), before);
+    }
+
+    #[test]
+    fn niri_snap_should_leave_no_empty_row_and_restore_the_stack_in_order() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1220.0, 820.0);
+        layout.set_gap(10.0);
+        layout.apply(&LayoutAction::CycleColumnWidth);
+        layout.apply(&LayoutAction::ConsumeWindowIntoColumn);
+        layout.apply(&LayoutAction::SnapTopRight);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(panes.len(), 2);
+        assert_eq!((panes[0].id, panes[0].y, panes[0].height), (2, 10.0, 800.0));
+        assert_eq!(panes[1].id, 1);
+        assert!(panes[1].floating);
+
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::ExpelWindowFromColumn);
+        layout.focus_window(1);
+        layout.apply(&LayoutAction::Restore);
+        let restored = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(
+            (restored[0].id, restored[0].y, restored[0].width),
+            (1, 10.0, 800.0)
+        );
+        assert_eq!(
+            (restored[1].id, restored[1].y, restored[1].width),
+            (2, 415.0, 800.0)
+        );
+        assert!(restored
+            .iter()
+            .all(|pane| !pane.floating && pane.height == 395.0));
+    }
+
+    #[test]
+    fn niri_navigation_and_moves_should_skip_a_floating_column_without_losing_its_slot() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1220.0, 820.0);
+        layout.set_gap(10.0);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::MaximizeColumn);
+        let third = layout.split_next("Browser".to_string());
+        layout.set_window_floating(2, true);
+        assert_eq!(layout.viewport_x(), 10.0);
+        layout.apply(&LayoutAction::FocusColumnLeft);
+        assert_eq!(layout.focused_id(), 1);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+        assert_eq!(layout.viewport_x(), 10.0);
+
+        layout.apply(&LayoutAction::MoveColumnRight);
+        layout.set_window_floating(2, false);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(
+            panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+            [third, 2, 1]
+        );
+        assert_eq!(panes[1].width, 1200.0);
+    }
+
+    #[test]
+    fn niri_consume_should_move_only_the_first_tiled_pane_and_forget_closed_floats() {
+        let mut layout = LayoutState::demo();
+        layout.set_window_floating(1, true);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::FocusColumnLeft);
+        assert_eq!(layout.focused_id(), 3);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::ConsumeWindowIntoColumn);
+        layout.set_window_floating(1, false);
+        assert_eq!(layout.niri_columns()[0].window_ids, [1]);
+        assert_eq!(layout.niri_columns()[1].window_ids, [2, 3]);
+
+        layout.set_window_floating(1, true);
+        assert!(layout.remove_window_by_id(1));
+        assert_eq!(layout.niri_columns().len(), 1);
+        assert_eq!(layout.niri_columns()[0].window_ids, [2, 3]);
     }
 
     #[test]
     fn niri_strip_should_cycle_column_widths_and_pan_viewport() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
+        layout.set_gap(0.0);
         layout.focus_window(1);
 
         assert_eq!(layout.focused_column_width(), ColumnWidth::OneHalf);
@@ -2510,7 +2596,7 @@ mod tests {
         assert_eq!(layout.niri_columns().len(), 3);
         assert!(layout.viewport_x() > 0.0);
 
-        let geoms = layout.compute_geometries(&WindowMode::NiriStrip, 0.0);
+        let geoms = layout.compute_geometries(&WindowMode::NiriStrip);
         assert_eq!(geoms.len(), 3);
         let focused_geom = geoms.iter().find(|g| g.focused).unwrap();
         assert!(focused_geom.x >= 0.0 && focused_geom.x + focused_geom.width <= 1200.0);
@@ -2526,13 +2612,14 @@ mod tests {
     fn niri_strip_should_consume_and_expel_windows_in_column() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
+        layout.set_gap(0.0);
         assert_eq!(layout.niri_columns().len(), 2);
 
         layout.apply(&LayoutAction::ConsumeWindowIntoColumn);
         assert_eq!(layout.niri_columns().len(), 1);
         assert_eq!(layout.niri_columns()[0].window_ids, vec![1, 2]);
 
-        let geoms = layout.compute_geometries(&WindowMode::NiriStrip, 0.0);
+        let geoms = layout.compute_geometries(&WindowMode::NiriStrip);
         assert_eq!(geoms.len(), 2);
         assert_eq!(geoms[0].x, geoms[1].x);
         assert_eq!(geoms[0].height, 400.0);
@@ -2540,6 +2627,62 @@ mod tests {
 
         layout.apply(&LayoutAction::ExpelWindowFromColumn);
         assert_eq!(layout.niri_columns().len(), 2);
+    }
+
+    #[test]
+    fn manual_scroll_should_not_reveal_focused_column_again() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1200.0, 800.0);
+        layout.apply(&LayoutAction::MaximizeColumn);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+        assert_eq!(layout.viewport_x(), 420.0);
+        assert_eq!(layout.focused_id(), 1);
+        layout.apply(&LayoutAction::ScrollViewportLeft);
+        assert_eq!(layout.viewport_x(), 0.0);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+        layout.apply(&LayoutAction::FocusFirst);
+        assert_eq!(layout.viewport_x(), 0.0);
+    }
+
+    #[test]
+    fn refreshing_the_workarea_should_preserve_manual_panning_until_resize() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1000.0, 600.0);
+        layout.apply(&LayoutAction::MaximizeColumn);
+        layout.apply(&LayoutAction::ScrollViewportRight);
+
+        layout.set_workarea(1000.0, 600.0);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!((panes[0].x, panes[0].width), (-342.0, 984.0));
+
+        layout.set_workarea(900.0, 500.0);
+        let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+        assert_eq!(
+            (panes[0].x, panes[0].width, panes[0].height),
+            (8.0, 884.0, 484.0)
+        );
+    }
+
+    #[test]
+    fn viewport_bounds_and_visibility_should_use_configured_gap() {
+        for gap in [0.0, 8.0, 24.0, 40.0] {
+            let mut layout = LayoutState::new();
+            layout.set_gap(gap);
+            layout.set_workarea(1200.0, 800.0);
+            layout.apply(&LayoutAction::MaximizeColumn);
+            layout.apply(&LayoutAction::ScrollViewportRight);
+            layout.apply(&LayoutAction::ScrollViewportRight);
+            let geoms = layout.compute_geometries(&WindowMode::NiriStrip);
+            let right_edge = geoms.iter().map(|g| g.x + g.width).fold(0.0f32, f32::max);
+            assert_eq!(right_edge, 1200.0 - gap);
+            layout.apply(&LayoutAction::FocusLast);
+            let focused = layout
+                .compute_geometries(&WindowMode::NiriStrip)
+                .into_iter()
+                .find(|g| g.focused)
+                .unwrap();
+            assert!(focused.x >= gap && focused.x + focused.width <= 1200.0 - gap);
+        }
     }
 
     #[test]
@@ -2575,6 +2718,68 @@ mod tests {
         let restored = layout.focused_window().unwrap();
         assert!(!restored.floating);
         assert_eq!(restored.width, 420.0);
+    }
+
+    #[test]
+    fn interleaved_snaps_should_cycle_and_restore_each_window_independently() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1200.0, 800.0);
+        layout.apply(&LayoutAction::ToggleFloat);
+        layout.apply(&LayoutAction::NudgeRight);
+        layout.apply(&LayoutAction::ExpandWindow);
+        let before = layout.windows();
+
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::Maximize);
+        layout.focus_window(1);
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        assert_eq!(layout.focused_window().unwrap().width, 400.0);
+        layout.apply(&LayoutAction::Restore);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::Restore);
+
+        for (win, original) in layout.windows().iter().zip(before) {
+            assert_eq!(
+                (win.floating, win.x, win.y, win.width, win.height),
+                (
+                    original.floating,
+                    original.x,
+                    original.y,
+                    original.width,
+                    original.height
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn restoring_an_unsnapped_window_should_not_discard_another_restore_point() {
+        let mut layout = LayoutState::new();
+        layout.apply(&LayoutAction::ToggleFloat);
+        layout.apply(&LayoutAction::SnapTopRight);
+        layout.focus_window(2);
+        layout.apply(&LayoutAction::Restore);
+        layout.focus_window(1);
+        layout.apply(&LayoutAction::Restore);
+        assert!(layout.focused_window().unwrap().floating);
+    }
+
+    #[test]
+    fn room_columns_should_share_the_entire_workarea_past_four_windows() {
+        let mut layout = LayoutState::demo();
+        layout.set_workarea(1003.0, 600.0);
+        layout.apply(&LayoutAction::SplitRow);
+        layout.apply(&LayoutAction::EnterRoomColumns);
+        let windows = layout.windows();
+        assert_eq!(windows.len(), 5);
+        let mut edge = 0.0;
+        for win in windows {
+            assert_eq!((win.x, win.y, win.height), (edge, 0.0, 600.0));
+            assert!((200.0..=201.0).contains(&win.width));
+            edge += win.width;
+        }
+        assert_eq!(edge, 1003.0);
     }
 
     #[test]

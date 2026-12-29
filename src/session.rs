@@ -2,7 +2,7 @@ use crate::de::DesktopAction;
 use crate::layout::LayoutAction;
 use crate::runner::WindowMode;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::time::Duration;
@@ -17,31 +17,52 @@ pub enum SessionRequest {
     DesktopAction { action: DesktopAction },
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum DispatchError {
+    NotHandled(String),
+    // Replaying a request after a lost reply could launch a second process.
+    Unconfirmed(String),
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotHandled(reason) => f.write_str(reason),
+            Self::Unconfirmed(reason) => write!(f, "action not confirmed: {reason}"),
+        }
+    }
+}
+
 /// Sends `request` to the compositor and waits for its verdict. The
 /// compositor answers `ok` only when it actually handled the request, so a
 /// request it does not implement comes back as an error instead of a
 /// silent success.
-pub fn dispatch(request: &SessionRequest) -> Result<(), String> {
+pub fn dispatch(request: &SessionRequest) -> Result<(), DispatchError> {
+    use DispatchError::{NotHandled, Unconfirmed};
     let Some(path) = std::env::var_os("ALPENGLOW_SESSION_CONTROL") else {
-        return Err("session control unavailable".to_string());
+        return Err(NotHandled("session control unavailable".to_string()));
     };
-    let mut stream = UnixStream::connect(&path).map_err(|error| error.to_string())?;
-    serde_json::to_writer(&mut stream, request).map_err(|error| error.to_string())?;
-    stream.write_all(b"\n").map_err(|error| error.to_string())?;
-    stream
-        .shutdown(Shutdown::Write)
-        .map_err(|error| error.to_string())?;
+    let mut command = serde_json::to_vec(request).map_err(|e| NotHandled(e.to_string()))?;
+    command.push(b'\n');
+    let mut stream = UnixStream::connect(&path).map_err(|e| NotHandled(e.to_string()))?;
     stream
         .set_read_timeout(Some(Duration::from_secs(2)))
-        .map_err(|error| error.to_string())?;
-    let mut reply = String::new();
+        .map_err(|e| NotHandled(e.to_string()))?;
     stream
-        .read_to_string(&mut reply)
-        .map_err(|error| format!("no reply from compositor: {error}"))?;
+        .write_all(&command)
+        .and_then(|()| stream.shutdown(Shutdown::Write))
+        .map_err(|e| Unconfirmed(e.to_string()))?;
+    let mut reply = String::new();
+    BufReader::new(stream)
+        .read_line(&mut reply)
+        .map_err(|e| Unconfirmed(format!("no reply from compositor: {e}")))?;
     match reply.trim() {
         "ok" => Ok(()),
-        "" => Err("compositor sent no reply".to_string()),
-        other => Err(other.strip_prefix("error: ").unwrap_or(other).to_string()),
+        "" => Err(Unconfirmed("compositor sent no reply".to_string())),
+        other => match other.strip_prefix("error: ") {
+            Some(reason) => Err(NotHandled(reason.to_string())),
+            None => Err(Unconfirmed("invalid compositor reply".to_string())),
+        },
     }
 }
 
@@ -85,6 +106,7 @@ mod tests {
 
     #[test]
     fn dispatch_should_succeed_only_when_compositor_confirms() {
+        use std::io::Read;
         use std::os::unix::net::UnixListener;
 
         let path = std::env::temp_dir().join(format!(
@@ -111,13 +133,28 @@ mod tests {
         // A compositor that reads the request and replies nothing must not
         // count as having handled it.
         let server = serve("");
-        assert!(dispatch(&lock).is_err());
+        assert!(matches!(
+            dispatch(&lock),
+            Err(DispatchError::Unconfirmed(_))
+        ));
         assert!(server.join().unwrap().contains(r#""action":"lock""#));
+
+        let server = serve("unexpected\n");
+        let terminal = SessionRequest::DesktopAction {
+            action: DesktopAction::Terminal,
+        };
+        assert!(matches!(
+            dispatch(&terminal),
+            Err(DispatchError::Unconfirmed(_))
+        ));
+        assert!(server.join().unwrap().contains(r#""action":"terminal""#));
 
         let server = serve("error: alpenglowed-comp does not implement desktop action `lock`\n");
         assert_eq!(
             dispatch(&lock),
-            Err("alpenglowed-comp does not implement desktop action `lock`".to_string())
+            Err(DispatchError::NotHandled(
+                "alpenglowed-comp does not implement desktop action `lock`".to_string()
+            ))
         );
         server.join().unwrap();
 

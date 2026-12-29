@@ -15,9 +15,12 @@ fn cli_reports_failed_actions() {
             .env_remove("ALPENGLOW_SESSION_CONTROL")
             .output()
             .unwrap();
-        assert!(!output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
         assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
         assert!(!output.stderr.is_empty(), "{args:?}: {output:?}");
+        if matches!(args[0], "niri" | "mode") {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("session control unavailable"));
+        }
     }
 }
 
