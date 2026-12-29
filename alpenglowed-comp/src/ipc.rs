@@ -338,6 +338,9 @@ mod tests {
         while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
             event_loop.dispatch(left, &mut ()).unwrap();
         }
+        // Calloop samples the clock once per poll. The deadline can pass while
+        // dispatching the first timers, so poll once after every timer is due.
+        event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
         for mut peer in peers {
             peer.set_nonblocking(true).unwrap();
             assert_eq!(peer.read(&mut byte).unwrap(), 0);
