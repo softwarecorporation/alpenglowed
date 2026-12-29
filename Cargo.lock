@@ -87,6 +87,7 @@ dependencies = [
 name = "alpenglowed-comp"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "smithay",
  "tracing",
  "tracing-subscriber",

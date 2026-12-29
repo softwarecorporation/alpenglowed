@@ -1,13 +1,52 @@
+use smithay::reexports::calloop::{
+    generic::Generic,
+    timer::{TimeoutAction, Timer},
+    EventLoop, Interest, Mode as Trigger, PostAction,
+};
 use smithay::reexports::rustix::{
     fs::{fchmod, fstat, open, Mode, OFlags},
     process::geteuid,
 };
-use std::io::{self, Read};
-use std::os::unix::fs::DirBuilderExt;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::UnixListener;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
+const MAX_CLIENTS: usize = 32;
+const READ_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn check_socket_parent(dir: &Path) -> io::Result<()> {
+    if !dir.is_absolute() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    // bind resolves the path again. Check from the root down, so each
+    // directory we rely on is protected by its already checked parent.
+    let uid = geteuid().as_raw();
+    let mut path = PathBuf::new();
+    for part in dir.components() {
+        if part == Component::ParentDir {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        path.push(part);
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir()
+            || (meta.uid() != uid && meta.uid() != 0)
+            || (meta.mode() & 0o022 != 0 && meta.mode() & 0o1000 == 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "session socket parent must prevent replacement by other users",
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// A nested compositor inherits the parent's address. Bind atomically and never
 /// unlink an existing socket (or any other file) to claim its name.
@@ -16,6 +55,7 @@ pub fn bind_session(
     runtime: &Path,
 ) -> io::Result<(UnixListener, PathBuf)> {
     if let Some(path) = requested {
+        check_socket_parent(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
         match UnixListener::bind(&path) {
             Ok(listener) => return Ok((listener, path)),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
@@ -24,6 +64,7 @@ pub fn bind_session(
     }
     // The runtime fallback can be shared. Socket permissions alone cannot
     // prevent another user from replacing its directory entry.
+    check_socket_parent(runtime)?;
     let uid = geteuid().as_raw();
     let dir = if runtime == std::env::temp_dir() {
         runtime.join(format!("alpenglowed-{uid}"))
@@ -68,15 +109,95 @@ pub fn bind_session(
     }
 }
 
+pub fn listen<State: 'static>(
+    event_loop: &EventLoop<'static, State>,
+    listener: UnixListener,
+    dispatch: fn(&mut State, &str) -> Result<(), String>,
+) -> io::Result<()> {
+    listener.set_nonblocking(true)?;
+    let weak = event_loop.handle().downgrade();
+    let timers = Rc::new(RefCell::new(HashMap::new()));
+    event_loop
+        .handle()
+        .insert_source(
+            Generic::new(listener, Interest::READ, Trigger::Level),
+            move |_, listener, _| {
+                let Some(handle) = weak.upgrade() else {
+                    return Ok(PostAction::Remove);
+                };
+                // Bound accept work per dispatch; each client gets its own
+                // nonblocking source, so an idle peer cannot stall Wayland.
+                for _ in 0..16 {
+                    let Ok((stream, _)) = listener.accept() else {
+                        break;
+                    };
+                    if timers.borrow().len() >= MAX_CLIENTS || stream.set_nonblocking(true).is_err()
+                    {
+                        continue;
+                    }
+                    let fd = stream.as_raw_fd();
+                    let mut line = IpcLine::default();
+                    let completed = Rc::clone(&timers);
+                    let on_read = weak.clone();
+                    let Ok(client) = handle.insert_source(
+                        Generic::new(stream, Interest::READ, Trigger::Level),
+                        move |_, stream, state| {
+                            let result = match line.read(&mut &**stream) {
+                                Ok(None) => return Ok(PostAction::Continue),
+                                Ok(Some(payload)) => dispatch(state, &payload),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            if let (Some(handle), Some(timer)) =
+                                (on_read.upgrade(), completed.borrow_mut().remove(&fd))
+                            {
+                                handle.remove(timer);
+                            }
+                            // A disconnected or stalled client must not stall other Wayland events.
+                            let mut peer = &**stream;
+                            if let Err(error) = result {
+                                let _ = writeln!(peer, "error: {error}");
+                            } else {
+                                let _ = peer.write_all(b"ok\n");
+                            }
+                            Ok(PostAction::Remove)
+                        },
+                    ) else {
+                        continue;
+                    };
+                    let expired = Rc::clone(&timers);
+                    let on_timeout = weak.clone();
+                    match handle.insert_source(
+                        Timer::from_duration(READ_TIMEOUT),
+                        move |_, _, _| {
+                            expired.borrow_mut().remove(&fd);
+                            if let Some(handle) = on_timeout.upgrade() {
+                                handle.remove(client);
+                            }
+                            TimeoutAction::Drop
+                        },
+                    ) {
+                        Ok(timer) => {
+                            timers.borrow_mut().insert(fd, timer);
+                        }
+                        Err(_) => handle.remove(client),
+                    }
+                }
+                Ok(PostAction::Continue)
+            },
+        )
+        .map_err(|err| err.error)?;
+    Ok(())
+}
+
 #[derive(Default)]
-pub struct IpcLine {
+struct IpcLine {
     bytes: Vec<u8>,
 }
 
 impl IpcLine {
     // None means the nonblocking stream needs more data. A completed command
     // does not need EOF: session clients delimit commands with a newline.
-    pub fn read(&mut self, stream: &mut impl Read) -> io::Result<Option<String>> {
+    fn read(&mut self, stream: &mut impl Read) -> io::Result<Option<String>> {
         let mut chunk = [0; 4096];
         loop {
             let remaining = MAX_LINE_BYTES - self.bytes.len();
@@ -113,7 +234,7 @@ impl IpcLine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Write, os::unix::net::UnixStream};
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
 
     #[test]
     fn nested_sessions_leave_the_parent_listener_reachable() {
@@ -141,7 +262,7 @@ mod tests {
 
     #[test]
     fn session_directory_must_be_private_and_not_a_symlink() {
-        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        use std::os::unix::fs::symlink;
 
         let root = std::env::temp_dir().join(format!("alp-private-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
@@ -165,6 +286,74 @@ mod tests {
         assert!(bind_session(None, &root).is_err());
         assert_eq!(original.metadata().unwrap().mode() & 0o777, 0o755);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn writable_runtime_requires_sticky_protection() {
+        let root = std::env::temp_dir().join(format!("alp-parent-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        for requested in [None, Some(root.join("custom.sock"))] {
+            assert_eq!(
+                bind_session(requested, &root).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        assert_eq!(root.read_dir().unwrap().count(), 0);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let (_listener, path) = bind_session(None, &root).unwrap();
+        UnixStream::connect(path).unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn idle_clients_are_capped_and_expire_without_blocking_reuse() {
+        let path = std::env::temp_dir().join(format!("alp-limit-{}.sock", std::process::id()));
+        let mut event_loop = EventLoop::try_new().unwrap();
+        listen(&event_loop, UnixListener::bind(&path).unwrap(), |_, _| {
+            Ok(())
+        })
+        .unwrap();
+        let mut peers: Vec<_> = (0..=MAX_CLIENTS)
+            .map(|_| UnixStream::connect(&path).unwrap())
+            .collect();
+        for _ in 0..=MAX_CLIENTS / 16 {
+            event_loop.dispatch(Duration::ZERO, &mut ()).unwrap();
+        }
+        let mut byte = [0];
+        let mut extra = peers.pop().unwrap();
+        extra.set_nonblocking(true).unwrap();
+        assert_eq!(extra.read(&mut byte).unwrap(), 0);
+        let mut active = peers.pop().unwrap();
+        active.write_all(b"first\n").unwrap();
+        event_loop
+            .dispatch(Duration::from_secs(1), &mut ())
+            .unwrap();
+        active.set_nonblocking(true).unwrap();
+        let mut reply = String::new();
+        active.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ok\n");
+
+        let deadline = std::time::Instant::now() + READ_TIMEOUT;
+        while let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) {
+            event_loop.dispatch(left, &mut ()).unwrap();
+        }
+        for mut peer in peers {
+            peer.set_nonblocking(true).unwrap();
+            assert_eq!(peer.read(&mut byte).unwrap(), 0);
+        }
+        let mut next = UnixStream::connect(&path).unwrap();
+        next.write_all(b"next\n").unwrap();
+        for _ in 0..2 {
+            event_loop
+                .dispatch(Duration::from_secs(1), &mut ())
+                .unwrap();
+        }
+        next.set_nonblocking(true).unwrap();
+        reply.clear();
+        next.read_to_string(&mut reply).unwrap();
+        assert_eq!(reply, "ok\n");
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
