@@ -31,7 +31,9 @@ pub enum LayoutAction {
     NudgeDown,
     ExpandWindow,
     ContractWindow,
+    #[serde(alias = "next_display")]
     FocusNext,
+    #[serde(alias = "previous_display", alias = "prev_display")]
     FocusPrevious,
     CloseFocused,
     ToggleFloat,
@@ -64,8 +66,6 @@ pub enum LayoutAction {
     Restore,
     ReasonableSize,
     ToggleFullscreen,
-    NextDisplay,
-    PreviousDisplay,
     // Niri-style scrollable strip actions
     FocusColumnLeft,
     FocusColumnRight,
@@ -130,8 +130,6 @@ impl LayoutAction {
             Self::Restore => "Restore",
             Self::ReasonableSize => "Reasonable Size",
             Self::ToggleFullscreen => "Toggle Fullscreen",
-            Self::NextDisplay => "Next Display",
-            Self::PreviousDisplay => "Previous Display",
             Self::FocusColumnLeft => "Niri: Focus Column Left",
             Self::FocusColumnRight => "Niri: Focus Column Right",
             Self::MoveColumnLeft => "Niri: Move Column Left",
@@ -195,8 +193,6 @@ impl LayoutAction {
             Self::Restore => "restore",
             Self::ReasonableSize => "reasonable_size",
             Self::ToggleFullscreen => "toggle_fullscreen",
-            Self::NextDisplay => "next_display",
-            Self::PreviousDisplay => "previous_display",
             Self::FocusColumnLeft => "focus_column_left",
             Self::FocusColumnRight => "focus_column_right",
             Self::MoveColumnLeft => "move_column_left",
@@ -233,8 +229,10 @@ impl LayoutAction {
             "nudge_down" => Some(Self::NudgeDown),
             "expand_window" | "expand" => Some(Self::ExpandWindow),
             "contract_window" | "contract" => Some(Self::ContractWindow),
-            "focus_next" => Some(Self::FocusNext),
-            "focus_previous" | "focus_prev" => Some(Self::FocusPrevious),
+            "focus_next" | "next_display" => Some(Self::FocusNext),
+            "focus_previous" | "focus_prev" | "previous_display" | "prev_display" => {
+                Some(Self::FocusPrevious)
+            }
             "close_focused" | "close" => Some(Self::CloseFocused),
             "toggle_float" | "float" => Some(Self::ToggleFloat),
             "grow_focused" | "grow" => Some(Self::GrowFocused),
@@ -265,8 +263,6 @@ impl LayoutAction {
             "restore" => Some(Self::Restore),
             "reasonable_size" | "reasonable" => Some(Self::ReasonableSize),
             "toggle_fullscreen" | "fullscreen" => Some(Self::ToggleFullscreen),
-            "next_display" => Some(Self::NextDisplay),
-            "previous_display" | "prev_display" => Some(Self::PreviousDisplay),
             "focus_column_left" | "column_left" => Some(Self::FocusColumnLeft),
             "focus_column_right" | "column_right" => Some(Self::FocusColumnRight),
             "move_column_left" => Some(Self::MoveColumnLeft),
@@ -335,8 +331,6 @@ impl LayoutAction {
             Self::Restore,
             Self::ReasonableSize,
             Self::ToggleFullscreen,
-            Self::NextDisplay,
-            Self::PreviousDisplay,
             Self::FocusColumnLeft,
             Self::FocusColumnRight,
             Self::MoveColumnLeft,
@@ -819,8 +813,6 @@ impl LayoutState {
             LayoutAction::Restore => self.restore_focused(),
             LayoutAction::ReasonableSize => self.reasonable_size_focused(),
             LayoutAction::ToggleFullscreen => self.toggle_fullscreen_focused(),
-            LayoutAction::NextDisplay => self.move_display_focused("Next Display"),
-            LayoutAction::PreviousDisplay => self.move_display_focused("Previous Display"),
             LayoutAction::FocusColumnLeft => self.focus_column(false),
             LayoutAction::FocusColumnRight => self.focus_column(true),
             LayoutAction::MoveColumnLeft => self.move_column(false),
@@ -968,6 +960,7 @@ impl LayoutState {
             WindowMode::NiriStrip => {
                 let mut out = Vec::new();
                 let mut cursor_x = inner_x;
+                let strip_y = (h - inner_h) * 0.5;
                 for col in &self.columns {
                     let windows: Vec<_> = col.tiled_windows(&self.root).collect();
                     if windows.is_empty() {
@@ -975,16 +968,15 @@ impl LayoutState {
                     }
                     let col_w = col.pixel_width(inner_w);
                     let screen_x = (cursor_x - self.viewport_x).round();
-                    let k = windows.len();
-                    let total_v_gap = pad * (k.saturating_sub(1) as f32);
-                    let cell_h = ((inner_h - total_v_gap) / (k as f32)).round().max(60.0);
+                    let rows = windows.len();
+                    let gaps = (rows - 1) as f32;
+                    // Give up the gaps before shrinking panes below their preferred 60 px.
+                    let row_gap = ((inner_h - rows as f32 * 60.0) / gaps.max(1.0))
+                        .floor()
+                        .clamp(0.0, pad);
+                    let content_h = inner_h - gaps * row_gap;
                     for (row_idx, win) in windows.into_iter().enumerate() {
-                        let win_y = (inner_y + (row_idx as f32) * (cell_h + pad)).round();
-                        let win_h = if row_idx + 1 == k {
-                            (inner_y + inner_h - win_y).round().max(60.0)
-                        } else {
-                            cell_h
-                        };
+                        let (top, height) = partition(content_h, row_idx, rows);
                         out.push(LayoutWindowView {
                             id: win.id,
                             title: win.title.clone(),
@@ -992,9 +984,9 @@ impl LayoutState {
                             focused: win.id == self.focused,
                             floating: false,
                             x: screen_x,
-                            y: win_y,
+                            y: strip_y + top + row_idx as f32 * row_gap,
                             width: col_w,
-                            height: win_h,
+                            height,
                         });
                     }
                     cursor_x += col_w + pad;
@@ -1393,18 +1385,14 @@ impl LayoutState {
         for (idx, win_id) in ids.iter().copied().enumerate() {
             let (rx, ry, rw, rh) = match effective {
                 RoomLayoutKind::Focus | RoomLayoutKind::Auto => {
+                    let main_w = (w * 0.60).round();
                     if n == 1 {
                         (0.0, 0.0, w, h)
                     } else if idx == 0 {
-                        let main_w = (w * 0.60).round();
                         (0.0, 0.0, main_w, h)
                     } else {
-                        let main_w = (w * 0.60).round();
-                        let side_w = (w - main_w).max(200.0);
-                        let side_count = (n - 1).max(1) as f32;
-                        let slot_h = (h / side_count).round();
-                        let side_idx = (idx - 1) as f32;
-                        (main_w, (side_idx * slot_h).round(), side_w, slot_h)
+                        let (top, height) = partition(h, idx - 1, n - 1);
+                        (main_w, top, w - main_w, height)
                     }
                 }
                 RoomLayoutKind::Stack => {
@@ -1419,18 +1407,15 @@ impl LayoutState {
                     }
                 }
                 RoomLayoutKind::Columns => {
-                    let left = (w * idx as f32 / n as f32).round();
-                    let right = (w * (idx + 1) as f32 / n as f32).round();
-                    (left, 0.0, right - left, h)
+                    let (left, width) = partition(w, idx, n);
+                    (left, 0.0, width, h)
                 }
                 RoomLayoutKind::Grid => {
                     let cols = ((n as f32).sqrt().ceil() as usize).max(1);
                     let rows = n.div_ceil(cols).max(1);
-                    let col_w = (w / cols as f32).round();
-                    let row_h = (h / rows as f32).round();
-                    let c = (idx % cols) as f32;
-                    let r = (idx / cols) as f32;
-                    (c * col_w, r * row_h, col_w, row_h)
+                    let (left, width) = partition(w, idx % cols, cols);
+                    let (top, height) = partition(h, idx / cols, rows);
+                    (left, top, width, height)
                 }
             };
             if let Some(win) = find_mut(&mut self.root, win_id) {
@@ -1445,14 +1430,14 @@ impl LayoutState {
     fn reasonable_size_focused(&mut self) {
         let w = self.workarea_width.max(320.0);
         let h = self.workarea_height.max(240.0);
-        let target_w = (w * 0.65).round().clamp(420.0, 1120.0);
-        let target_h = (h * 0.70).round().clamp(280.0, 760.0);
+        let target_w = (w * 0.65).round().clamp(420.0, 1120.0).min(w);
+        let target_h = (h * 0.70).round().clamp(280.0, 760.0).min(h);
         if let Some(window) = find_mut(&mut self.root, self.focused) {
             window.set_floating(true);
             window.set_size(target_w, target_h);
             window.set_position(
-                ((w - target_w) * 0.5).round().max(16.0),
-                ((h - target_h) * 0.5).round().max(16.0),
+                ((w - target_w) * 0.5).round(),
+                ((h - target_h) * 0.5).round(),
             );
             window.detail = "Reasonable Size".to_string();
         }
@@ -1476,20 +1461,6 @@ impl LayoutState {
                 window.set_size(w, h);
                 window.detail = "Fullscreen".to_string();
             }
-        }
-    }
-
-    fn move_display_focused(&mut self, display_label: &str) {
-        let w = self.workarea_width.max(320.0);
-        let h = self.workarea_height.max(240.0);
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if window.floating {
-                window.set_position(
-                    ((w - window.width) * 0.5).round().max(16.0),
-                    ((h - window.height) * 0.5).round().max(16.0),
-                );
-            }
-            window.detail = format!("Moved to {display_label}");
         }
     }
 
@@ -1663,6 +1634,23 @@ impl LayoutView {
             }
         }
     }
+}
+
+// Share rounded edges, keeping the exact outer edge and subpixel slots in very dense stacks.
+fn partition(extent: f32, index: usize, parts: usize) -> (f32, f32) {
+    let edge = |i: usize| {
+        if i == parts {
+            return extent;
+        }
+        let offset = extent * i as f32 / parts as f32;
+        if extent < parts as f32 {
+            offset
+        } else {
+            offset.round()
+        }
+    };
+    let start = edge(index);
+    (start, edge(index + 1) - start)
 }
 
 fn compute_tiled_geometries(
@@ -2391,6 +2379,31 @@ mod tests {
     }
 
     #[test]
+    fn legacy_display_commands_cycle_focus_without_moving_the_window() {
+        let mut layout = LayoutState::new();
+        layout.apply(&LayoutAction::SnapLeftHalf);
+        let before = layout.focused_window().unwrap();
+        for (command, action) in [
+            ("next_display", LayoutAction::FocusNext),
+            ("previous_display", LayoutAction::FocusPrevious),
+        ] {
+            let parsed: LayoutAction = serde_json::from_value(serde_json::json!(command)).unwrap();
+            assert_eq!(parsed, action);
+            assert_eq!(serde_json::to_value(&parsed).unwrap(), action.label());
+            layout.apply(&parsed);
+            assert_eq!(
+                layout.focused_id() == before.id,
+                action == LayoutAction::FocusPrevious
+            );
+        }
+        let after = layout.focused_window().unwrap();
+        assert_eq!(
+            (after.x, after.y, after.detail),
+            (before.x, before.y, before.detail)
+        );
+    }
+
+    #[test]
     fn minimum_sized_snaps_should_stay_inside_the_strip_workarea() {
         let mut layout = LayoutState::new();
         layout.set_workarea(400.0, 240.0);
@@ -2412,6 +2425,26 @@ mod tests {
                 expected,
                 "{action:?}"
             );
+        }
+    }
+
+    #[test]
+    fn reasonable_size_should_center_within_the_strip_workarea() {
+        let mut layout = LayoutState::new();
+        for (width, height, expected) in [
+            (400.0, 240.0, (0.0, 0.0, 400.0, 240.0)),
+            (430.0, 290.0, (5.0, 5.0, 420.0, 280.0)),
+            (1200.0, 800.0, (210.0, 120.0, 780.0, 560.0)),
+            (2000.0, 1200.0, (440.0, 220.0, 1120.0, 760.0)),
+        ] {
+            layout.set_workarea(width, height);
+            layout.apply(&LayoutAction::ReasonableSize);
+            let win = layout
+                .compute_geometries(&WindowMode::NiriStrip)
+                .into_iter()
+                .find(|win| win.focused && win.floating)
+                .unwrap();
+            assert_eq!((win.x, win.y, win.width, win.height), expected);
         }
     }
 
@@ -2690,6 +2723,37 @@ mod tests {
     }
 
     #[test]
+    fn deep_niri_columns_should_fit_every_row_as_the_workarea_resizes() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1000.0, 600.0);
+        for _ in 2..10 {
+            layout.apply(&LayoutAction::SplitRow);
+        }
+        let last = layout.focused_id();
+        layout.focus_window(1);
+        for _ in 1..10 {
+            layout.apply(&LayoutAction::ConsumeWindowIntoColumn);
+        }
+        layout.focus_window(last);
+
+        for (height, gap, min_height) in
+            [(600.0, 0.0, 58.0), (652.0, 4.0, 60.0), (800.0, 8.0, 71.0)]
+        {
+            layout.set_workarea(1000.0, height);
+            let panes = layout.compute_geometries(&WindowMode::NiriStrip);
+            assert_eq!(panes.len(), 10);
+            assert!(panes[9].focused);
+            let mut y = 8.0;
+            for pane in panes {
+                assert_eq!((pane.x, pane.y), (8.0, y));
+                assert!((min_height..=min_height + 1.0).contains(&pane.height));
+                y += pane.height + gap;
+            }
+            assert_eq!(y - gap, height - 8.0);
+        }
+    }
+
+    #[test]
     fn manual_scroll_should_not_reveal_focused_column_again() {
         let mut layout = LayoutState::new();
         layout.set_workarea(1200.0, 800.0);
@@ -2791,7 +2855,6 @@ mod tests {
             LayoutAction::CenterFocused,
             LayoutAction::ReasonableSize,
             LayoutAction::ToggleFullscreen,
-            LayoutAction::NextDisplay,
             LayoutAction::EnterRoomStack,
         ] {
             let mut layout = LayoutState::new();
@@ -2891,6 +2954,29 @@ mod tests {
     }
 
     #[test]
+    fn narrow_focus_rooms_should_fit_the_side_stack_beside_the_main_pane() {
+        for count in [2, 4] {
+            let mut layout = LayoutState::new();
+            layout.set_workarea(400.0, 323.0);
+            for _ in 2..count {
+                layout.apply(&LayoutAction::SplitRow);
+            }
+            layout.apply(&LayoutAction::EnterRoomFocus);
+            let panes = layout.windows();
+            assert_eq!(panes.len(), count);
+            assert!(panes.iter().all(|pane| pane.floating));
+            assert_eq!((panes[0].x, panes[0].width), (0.0, 240.0));
+            let mut top = 0.0;
+            for pane in &panes[1..] {
+                assert_eq!((pane.x, pane.y, pane.width), (240.0, top, 160.0));
+                assert!(pane.height > 0.0);
+                top += pane.height;
+            }
+            assert_eq!(top, 323.0);
+        }
+    }
+
+    #[test]
     fn deep_room_stacks_should_keep_every_pane_inside_the_workarea() {
         let mut layout = LayoutState::new();
         for _ in 2..21 {
@@ -2925,6 +3011,27 @@ mod tests {
             edge += win.width;
         }
         assert_eq!(edge, 1003.0);
+    }
+
+    #[test]
+    fn room_grid_should_share_rounded_edges_even_with_a_partial_last_row() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(323.0, 323.0);
+        for _ in 2..7 {
+            layout.apply(&LayoutAction::SplitRow);
+        }
+        layout.apply(&LayoutAction::EnterRoomGrid);
+        let panes = layout.windows();
+        assert_eq!(panes.len(), 7);
+        let edges = [0.0, 108.0, 215.0, 323.0];
+        for (i, pane) in panes.iter().enumerate() {
+            assert!(pane.floating);
+            let (col, row) = (i % 3, i / 3);
+            assert_eq!(
+                (pane.x, pane.y, pane.x + pane.width, pane.y + pane.height),
+                (edges[col], edges[row], edges[col + 1], edges[row + 1])
+            );
+        }
     }
 
     #[test]

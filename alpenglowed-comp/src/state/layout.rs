@@ -523,9 +523,7 @@ impl CompLayout {
             | ExpelWindowFromColumn => {
                 self.column_action(action, focus, &self.tiled_ids(active));
             }
-            FocusNext | FocusPrevious | FocusFirst | FocusLast | NextDisplay | PreviousDisplay
-                if !windows.is_empty() =>
-            {
+            FocusNext | FocusPrevious | FocusFirst | FocusLast if !windows.is_empty() => {
                 let pos = windows
                     .iter()
                     .position(|(other, _)| *other == id)
@@ -534,7 +532,7 @@ impl CompLayout {
                 let target = match action {
                     FocusFirst => 0,
                     FocusLast => count - 1,
-                    FocusPrevious | PreviousDisplay => (pos + count - 1) % count,
+                    FocusPrevious => (pos + count - 1) % count,
                     _ => (pos + 1) % count,
                 };
                 *focus = windows[target].0;
