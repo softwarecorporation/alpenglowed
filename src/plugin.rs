@@ -2591,7 +2591,6 @@ fn format_calc_number(value: f64) -> String {
 
 enum CalcError {
     Unsupported,
-    PrecisionLoss,
     Limit,
 }
 
@@ -2605,8 +2604,9 @@ fn calc(expr: &str, fallback: impl FnOnce(&str) -> Option<f64>) -> Option<String
         Ok(value) => Some(value),
         Err(CalcError::Limit) => None,
         // An incomplete parse cannot establish that every exponent is integral.
-        Err(CalcError::Unsupported) if expr.contains('^') => None,
-        Err(CalcError::Unsupported | CalcError::PrecisionLoss) => fallback(expr)
+        // bc -l also computes remainders with a fractional quotient, even for integers.
+        Err(CalcError::Unsupported) if expr.contains(['^', '%']) => None,
+        Err(CalcError::Unsupported) => fallback(expr)
             .filter(|value| value.is_finite())
             .map(format_calc_number),
     }
@@ -2656,157 +2656,60 @@ fn calculator_output(mut command: Command, expr: &str, timeout: Duration) -> Opt
 }
 
 fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
+    use num::{BigInt, BigRational as Number, Integer, Signed, ToPrimitive, Zero};
+
     type CalcResult = Result<Number, CalcError>;
 
     // Preserve decimal literals through intermediate operations without starting bc
-    // on every edit. A sum that outgrows the checked fraction needs the whole input.
-    #[derive(Clone, Copy)]
-    enum Number {
-        Fraction(i128, i128),
-        Float(f64, f64),
+    // on every edit. Bound the size before exponentiation: even a short input can
+    // otherwise require an arbitrarily large allocation.
+    const MAX_BITS: u64 = 4096;
+    fn width(value: &Number) -> u64 {
+        value.numer().bits().max(value.denom().bits())
     }
-    impl Number {
-        fn literal(text: &str) -> Option<Self> {
-            let Some((_, tail)) = text.split_once('.') else {
-                return Some(Self::Fraction(text.parse().ok()?, 1));
-            };
-            let units = text.replace('.', "").parse().ok()?;
-            let scale = 10_i128.checked_pow(tail.len() as u32)?;
-            Some(Self::Fraction(units, scale))
-        }
 
-        fn parts(self) -> (f64, f64) {
-            fn split(n: i128) -> (f64, f64) {
-                let high = n as f64;
-                // The largest positive integers round up one past i128::MAX.
-                let low = if high == -(i128::MIN as f64) {
-                    n - i128::MAX - 1
-                } else {
-                    n - high as i128
-                };
-                (high, low as f64)
-            }
-            match self {
-                Self::Fraction(n, d) => Self::quotient(split(n), split(d)),
-                Self::Float(high, low) => (high, low),
-            }
-        }
+    fn as_float(value: &Number) -> Result<f64, CalcError> {
+        value
+            .to_f64()
+            .filter(|f| f.is_finite() && (*f != 0.0 || value.is_zero()))
+            .ok_or(CalcError::Limit)
+    }
 
-        fn quotient((a, da): (f64, f64), (b, db): (f64, f64)) -> (f64, f64) {
-            let q = a / b;
-            (q, ((-q).mul_add(b, a) + da - q * db) / b)
-        }
-
-        // Neumaier summation keeps the low part when a later term cancels the
-        // large one. Store it on the number so parentheses don't discard it.
-        fn sum(a: f64, b: f64) -> (f64, f64) {
-            let total = a + b;
-            let error = if a.abs() >= b.abs() {
-                (a - total) + b
-            } else {
-                (b - total) + a
-            };
-            (total, error)
-        }
-
-        fn integer(self) -> Option<i128> {
-            match self {
-                Self::Fraction(n, d) if n.checked_rem(d) == Some(0) => n.checked_div(d),
-                _ => None,
-            }
-        }
-
-        fn formatted(self) -> String {
-            // Don't round a large total back through f64 if it fits the six-place display.
-            if let Self::Fraction(n, d) = self {
-                let negative = n != 0 && (n < 0) != (d < 0);
-                let sign = if negative { "-" } else { "" };
-                let (n, d) = (n.unsigned_abs(), d.unsigned_abs());
-                let scaled = (n % d).checked_mul(1_000_000);
-                if let Some(part) = scaled.filter(|part| part.is_multiple_of(d)) {
-                    let text = format!("{sign}{}.{:06}", n / d, part / d);
-                    return text.trim_end_matches('0').trim_end_matches('.').to_string();
+    fn binary(lhs: Number, op: u8, rhs: Number) -> CalcResult {
+        let value = match op {
+            b'+' => lhs + rhs,
+            b'-' => lhs - rhs,
+            b'*' => lhs * rhs,
+            b'/' if !rhs.is_zero() => lhs / rhs,
+            b'%' if !rhs.is_zero() => lhs % rhs,
+            b'^' if lhs.is_zero() && rhs.is_negative() => return Err(CalcError::Limit),
+            b'^' if rhs.is_integer() => {
+                let power = rhs.numer().to_i32().ok_or(CalcError::Limit)?;
+                if width(&lhs) * u64::from(power.unsigned_abs()) > MAX_BITS {
+                    return Err(CalcError::Limit);
                 }
+                lhs.pow(power)
             }
-            let (high, low) = self.parts();
-            format_calc_number(high + low)
-        }
-
-        fn finite(value: f64, correction: f64) -> CalcResult {
-            let (high, low) = Self::sum(value, correction);
-            high.is_finite()
-                .then_some(Self::Float(high, low))
-                .ok_or(CalcError::Limit)
-        }
-
-        fn checked(self, op: u8, rhs: Self) -> Option<Self> {
-            let (Self::Fraction(a, b), Self::Fraction(c, d)) = (self, rhs) else {
-                return None;
-            };
-            let (n, divisor) = match op {
-                b'+' | b'-' | b'%' => {
-                    // Use the least common denominator so repeated sums don't inflate it.
-                    let (mut x, mut y) = (b.unsigned_abs(), d.unsigned_abs());
-                    while y != 0 {
-                        (x, y) = (y, x % y);
-                    }
-                    let gcd = i128::try_from(x).ok()?;
-                    let left = a.checked_mul(d / gcd)?;
-                    let right = c.checked_mul(b / gcd)?;
-                    let n = match op {
-                        b'+' => left.checked_add(right)?,
-                        b'-' => left.checked_sub(right)?,
-                        _ => left.checked_rem(right)?,
-                    };
-                    (n, b.checked_mul(d / gcd)?)
+            b'^' => {
+                // Approximate only the fractional power, then keep that value
+                // exactly through later cancellation, division and remainders.
+                let power = as_float(&lhs)?.powf(as_float(&rhs)?);
+                if power == 0.0 && !lhs.is_zero() {
+                    return Err(CalcError::Limit);
                 }
-                b'*' => (a.checked_mul(c)?, b.checked_mul(d)?),
-                b'/' if c != 0 => (a.checked_mul(d)?, b.checked_mul(c)?),
-                b'^' => {
-                    let exponent = rhs.integer()?;
-                    let power = u32::try_from(exponent.unsigned_abs()).ok()?;
-                    let (n, d) = if exponent < 0 { (b, a) } else { (a, b) };
-                    if d == 0 {
-                        return None;
-                    }
-                    (n.checked_pow(power)?, d.checked_pow(power)?)
-                }
-                _ => return None,
-            };
-            Some(Self::Fraction(n, divisor))
-        }
-
-        fn binary(self, op: u8, rhs: Self) -> CalcResult {
-            if let Some(exact) = self.checked(op, rhs) {
-                return Ok(exact);
+                Number::from_float(power).ok_or(CalcError::Limit)?
             }
-            let (a, da) = self.parts();
-            let (b, db) = rhs.parts();
-            let (value, correction) = match op {
-                b'+' | b'-' => {
-                    let (b, db) = if op == b'-' { (-b, -db) } else { (b, db) };
-                    let (total, error) = Self::sum(a, b);
-                    (total, error + (da + db))
-                }
-                b'*' => {
-                    let product = a * b;
-                    (product, a.mul_add(b, -product) + a * db + b * da)
-                }
-                b'/' if b != 0.0 => Self::quotient((a, da), (b, db)),
-                b'%' if b != 0.0 => ((a + da) % (b + db), 0.0),
-                b'^' => ((a + da).powf(b + db), 0.0),
-                _ => return Err(CalcError::Unsupported),
-            };
-            Self::finite(value, correction)
-        }
+            _ => return Err(CalcError::Unsupported),
+        };
+        (width(&value) <= MAX_BITS)
+            .then_some(value)
+            .ok_or(CalcError::Limit)
     }
 
     struct Parser<'a> {
         bytes: &'a [u8],
         pos: usize,
         depth: usize,
-        inexact_sum: bool,
-        requires_native_power: bool,
     }
     impl<'a> Parser<'a> {
         // Parentheses, unary signs and right-associative powers share one stack budget.
@@ -2834,9 +2737,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 match self.bytes[self.pos] {
                     op @ (b'+' | b'-') => {
                         self.pos += 1;
-                        lhs = lhs.binary(op, self.parse_term()?)?;
-                        // Finish checking nesting and overflow before allowing the fallback.
-                        self.inexact_sum |= matches!(lhs, Number::Float(..));
+                        lhs = binary(lhs, op, self.parse_term()?)?;
                     }
                     _ => break,
                 }
@@ -2853,7 +2754,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 match self.bytes[self.pos] {
                     op @ (b'*' | b'/' | b'%') => {
                         self.pos += 1;
-                        lhs = lhs.binary(op, self.parse_power()?)?;
+                        lhs = binary(lhs, op, self.parse_power()?)?;
                     }
                     _ => break,
                 }
@@ -2866,9 +2767,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' {
                 self.pos += 1;
                 let exp = self.nested(Self::parse_power)?;
-                // bc can truncate fractional exponents anywhere in the expression.
-                self.requires_native_power |= exp.integer().is_none();
-                base.binary(b'^', exp)
+                binary(base, b'^', exp)
             } else {
                 Ok(base)
             }
@@ -2885,7 +2784,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 }
                 b'-' => {
                     self.pos += 1;
-                    Number::Fraction(-1, 1).binary(b'*', self.nested(Self::parse_unary)?)
+                    Ok(-self.nested(Self::parse_unary)?)
                 }
                 _ => self.parse_primary(),
             }
@@ -2923,28 +2822,38 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             }
             let text = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| CalcError::Unsupported)?;
-            if let Some(exact) = Number::literal(text) {
-                return Ok(exact);
-            }
-            Number::finite(text.parse().map_err(|_| CalcError::Unsupported)?, 0.0)
+            let scale = text.split_once('.').map_or(0, |(_, tail)| tail.len());
+            let units = text
+                .replace('.', "")
+                .parse()
+                .map_err(|_| CalcError::Unsupported)?;
+            Ok(Number::new(units, BigInt::from(10).pow(scale as u32)))
         }
     }
     let mut parser = Parser {
         bytes: expr.as_bytes(),
         pos: 0,
         depth: 0,
-        inexact_sum: false,
-        requires_native_power: false,
     };
     let value = parser.parse_expr()?;
     parser.skip_ws();
     if parser.pos != parser.bytes.len() {
         return Err(CalcError::Unsupported);
     }
-    if parser.inexact_sum && !parser.requires_native_power {
-        return Err(CalcError::PrecisionLoss);
+    // Don't round a large total back through f64 for the six-place display.
+    let scale = BigInt::from(1_000_000);
+    let (mut scaled, remainder) = (value.numer().abs() * &scale).div_rem(value.denom());
+    let twice = remainder * 2u32;
+    if twice > *value.denom() || (twice == *value.denom() && scaled.is_odd()) {
+        scaled += 1;
     }
-    Ok(value.formatted())
+    if scaled.is_zero() {
+        return Ok(format_calc_number(as_float(&value)?));
+    }
+    let sign = if value.is_negative() { "-" } else { "" };
+    let (whole, part) = scaled.div_rem(&scale);
+    let text = format!("{sign}{whole}.{part:06}");
+    Ok(text.trim_end_matches('0').trim_end_matches('.').to_string())
 }
 
 #[cfg(feature = "full")]
@@ -3680,6 +3589,10 @@ mod tests {
             ("(1/10^30+2^0.5)-2^0.5", "1e-30"),
             ("2^0.5-(2^0.5+1/10^30)", "-1e-30"),
             ("(10^17+2^0.5)/2-50000000000000000", "0.707107"),
+            ("1^0.5/55*55-1", "0"),
+            ("(10^17+1^0.5)%10", "1"),
+            ("(10^17+1^0.5)^1-10^17", "1"),
+            ("(2^0.5+1)^2", "5.828427"),
             ("4^0.5+1", "3"),
             ("1-9^(1/2)", "-2"),
             ("4^-0.5+1", "1.5"),
@@ -3695,11 +3608,11 @@ mod tests {
     }
 
     #[test]
-    fn calculator_never_passes_fractional_powers_to_bc() {
+    fn calculator_never_passes_fractional_powers_or_remainders_to_bc() {
         let mixed = format!("({}+1)*0+2^0.5", i128::MAX);
         let value = calc(&mixed, |_| panic!("fractional power reached bc"));
         assert_eq!(value.as_deref(), Some("1.414214"));
-        for expr in ["2^0.5+", "1/**/+2^0.5"] {
+        for expr in ["2^0.5+", "1/**/+2^0.5", "55/**/%10"] {
             assert_eq!(calc(expr, |_| panic!("{expr} reached bc")), None);
         }
     }
@@ -3732,25 +3645,23 @@ mod tests {
     }
 
     #[test]
-    fn calculator_sends_the_whole_sum_to_bc_when_native_precision_runs_out() {
+    fn calculator_preserves_arithmetic_beyond_the_machine_integer_range() {
         let large = i128::MAX;
-        let expr = format!("{large}+1-{large}");
-        let result = calc(&expr, |input| {
-            assert_eq!(input, expr.as_str());
-            Some(1.0)
-        });
-        assert_eq!(result.as_deref(), Some("1"));
-        assert_eq!(calc(&expr, |_| None), None);
-
-        let oversized = format!("{large}0+1");
-        for input in [oversized.as_str(), "2^-128+1"] {
-            let mut forwarded = None;
-            let result = calc(input, |expr| {
-                forwarded = Some(expr.to_owned());
-                None
-            });
-            assert_eq!(forwarded.as_deref(), Some(input));
-            assert_eq!(result, None);
+        for (input, expected) in [
+            (format!("{large}+1-{large}"), "1"),
+            (
+                format!("{large}0+1"),
+                "1701411834604692317316873037158841057271",
+            ),
+            (format!("({large}+1)%10"), "8"),
+            (format!("-({large}+1)%10"), "-8"),
+            ("2^-128+1".to_owned(), "1"),
+        ] {
+            assert_eq!(
+                evaluate_calculator(&input).as_deref(),
+                Some(expected),
+                "{input}"
+            );
         }
     }
 

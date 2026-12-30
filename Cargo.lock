@@ -76,6 +76,7 @@ dependencies = [
  "crepuscularity-gpui",
  "crepuscularity-web",
  "fuzzy-matcher",
+ "num",
  "objc2 0.6.4",
  "raw-window-handle",
  "rustix 1.1.6",

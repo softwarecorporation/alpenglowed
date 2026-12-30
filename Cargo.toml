@@ -22,6 +22,7 @@ crepuscularity-core = { version = "=0.4.25" }
 crepuscularity-gpui = { version = "=0.5.8", features = ["wayland"] }
 crepuscularity-web = { version = "=0.4.20" }
 fuzzy-matcher = "0.3"
+num = "0.4"
 rustix = { version = "1.1.6", features = ["event"] }
 smithay = { version = "0.7", default-features = false, features = ["wayland_frontend", "desktop"], optional = true }
 serde = { version = "1", features = ["derive"] }
