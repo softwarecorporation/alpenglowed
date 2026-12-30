@@ -32,24 +32,24 @@ def swatches(frame):
     return "/".join("".join(color(x, y) for x in xs) for y in ys)
 
 
-def gpui_status(pixels, log, index, secondary):
+def gpui_status(pixels, log, index, titles):
     # GPUI creates the fullscreen desktop first, then Settings or the launcher. Ignore cursor surfaces.
     roots = re.findall(rb"\.get_xdg_surface\([^,\n]+, wl_surface[@#](\d+)\)", log)
     keys = re.findall(rb"wl_keyboard[@#]\d+\.(enter|leave)\(\d+, wl_surface[@#](\d+)", log)
     red = pixels[::3]
     levels, peak = len(set(red)), max(red, default=0)
-    if (b"alpenglowed-desktop" in log and secondary in log
-            and len(roots) == 2 and keys[-1:] == [(b"enter", roots[index])]
+    if (all(title in log for title in titles)
+            and len(roots) == len(titles) and keys[-1:] == [(b"enter", roots[index])]
             and levels > 32 and peak > 160):
         return "painted"
     return f"surfaces={roots}, keyboard={keys[-1:]}, red levels={levels}, peak={peak}"
 
 
-def screen_words(step):
+def screen_words(step, threshold="35%"):
     # Isolate light lettering from dark panels and cyan borders for sparse OCR.
     ink = subprocess.check_output([
         "convert", OUT / f"{step}.png", "-channel", "R", "-separate", "+channel",
-        "-resize", "250%", "-threshold", "35%", "-negate", "-depth", "8", "pgm:-"
+        "-resize", "250%", "-threshold", threshold, "-negate", "-depth", "8", "pgm:-"
     ], timeout=4)
     text = subprocess.check_output([
         "tesseract", "stdin", "stdout", "--psm", "11", "--dpi", "240"
@@ -63,7 +63,8 @@ def smoke(phase, runtime, cleanup):
     env = dict(os.environ, XDG_RUNTIME_DIR=runtime, ALPENGLOW_SESSION_CONTROL=control,
                ALPENGLOWED_MODE="tiling", ALPENGLOWED_ROLE="desktop", RUST_LOG="info",
                LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", WINIT_X11_SCALE_FACTOR="1")
-    for key in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "RESOURCE_NAME", "ZED_HEADLESS"):
+    for key in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "RESOURCE_NAME", "ZED_HEADLESS",
+                "ALPENGLOWED_INSTALLER_TARGET", "ALPENGLOWED_BROWSER_CMD_BAR"):
         env.pop(key, None)
     children = []
 
@@ -117,16 +118,30 @@ def smoke(phase, runtime, cleanup):
         subprocess.run(["import", "-silent", "-window", window, image], check=True, timeout=4)
         return subprocess.check_output(["convert", image, "-depth", "8", "rgb:-"], timeout=4)
 
-    if phase in ("desktop", "launcher"):
+    if phase in ("desktop", "launcher", "browser"):
         icd = next(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
         env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd))
-        args = ["--query=!shrug"] if phase == "launcher" else ["--open-settings", "--demo-layout"]
+        args, titles = {
+            "desktop": (["--open-settings", "--demo-layout"], [b"alpenglowed-desktop", b"alpenglowed-settings"]),
+            "launcher": (["--query=!shrug"], [b"alpenglowed-desktop", b"alpenglowed-launcher"]),
+            "browser": (["--browser"], [b"Alpenglow Browser"]),
+        }[phase]
         start(phase + "-gpui", "target/debug/alpenglowed", *args)
         log = OUT / f"{phase}-gpui.log"
-        secondary = b"alpenglowed-launcher" if phase == "launcher" else b"alpenglowed-settings"
 
         def capture(step, index):
-            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, secondary), "painted", 20)
+            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, titles), "painted", 20)
+
+        if phase == "browser":
+            capture("browser", 0)
+            initial = frame("browser")
+            # Prove the client receives keyboard input before checking disabled controls.
+            subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "ctrl+k"], check=True, timeout=5)
+            wait("command bar", lambda: frame("browser-commands") != initial, True)
+            subprocess.run(["xdotool", "key", "--delay", "100", "Escape", "ctrl+equal", "ctrl+Left",
+                            "ctrl+Right", "ctrl+r"], check=True, timeout=5)
+            wait("no simulated zoom or navigation", lambda: frame("browser-restored") == initial, True)
+            return
 
         if phase == "launcher":
             capture("launcher", 1)
@@ -191,7 +206,7 @@ def smoke(phase, runtime, cleanup):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for phase in ("layout", "desktop", "launcher"):
+    for phase in ("layout", "desktop", "launcher", "browser"):
         with tempfile.TemporaryDirectory(dir="/tmp") as runtime, ExitStack() as cleanup:
             try:
                 smoke(phase, runtime, cleanup)
@@ -207,3 +222,6 @@ if __name__ == "__main__":
     desktop = screen_words("desktop")
     if len(desktop & {"workspace", "scratch", "shell", "inspector"}) < 3:
         raise RuntimeError(f"unreadable desktop pane titles: {sorted(desktop)}")
+    browser = screen_words("browser", "23%")
+    if not {"rendering", "not", "implemented"} <= browser:
+        raise RuntimeError(f"missing Linux browser notice: {sorted(browser)}")
