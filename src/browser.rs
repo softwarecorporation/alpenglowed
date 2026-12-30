@@ -2202,7 +2202,7 @@ impl Render for StandaloneBrowserWindow {
                                         div()
                                             .font(font("Geist Mono"))
                                             .text_size(px(10.5))
-                                            .text_color(rgb(TC_TEXT_FAINT))
+                                            .text_color(rgb(TC_TEXT_DIM))
                                             .child(format!("{COMMAND_KEY}K")),
                                     ),
                             ),
@@ -2241,8 +2241,8 @@ impl Render for StandaloneBrowserWindow {
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
-                                                .text_color(rgb(TC_TEXT_FAINT))
+                                                .text_size(px(13.))
+                                                .text_color(rgb(TC_TEXT))
                                                 .child("Page rendering is not implemented on this platform"),
                                         ),
                                 )
