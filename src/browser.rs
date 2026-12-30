@@ -244,6 +244,36 @@ pub struct BrowserTabDisplay {
     pub title: String,
     pub url: String,
     pub is_active: bool,
+    // Positions change when other tabs close. IDs are never reused within a window.
+    id: usize,
+    load_requested: bool,
+}
+
+impl BrowserTabDisplay {
+    fn new(id: usize, url: String, is_active: bool) -> Self {
+        Self {
+            title: tab_title(&url),
+            url,
+            is_active,
+            id,
+            load_requested: true,
+        }
+    }
+
+    fn take_load_request(&mut self) -> Option<&str> {
+        std::mem::take(&mut self.load_requested).then_some(self.url.as_str())
+    }
+}
+
+fn tab_title(url: &str) -> String {
+    let parsed = url::Url::parse(url).ok();
+    let host = parsed.as_ref().and_then(url::Url::host_str).unwrap_or(url);
+    match host.strip_prefix("www.").unwrap_or(host) {
+        "docs.rs" => "Docs.rs".to_string(),
+        "github.com" => "GitHub".to_string(),
+        "rust-lang.org" => "Rust".to_string(),
+        other => other.to_string(),
+    }
 }
 
 fn extract_page_links(url: &str, html: &str) -> Vec<(String, String)> {
@@ -529,9 +559,21 @@ fn collapse_whitespace(s: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-pub mod macos_webview {
-    use std::ffi::{c_char, c_void, CString};
-    use std::sync::Mutex;
+mod macos_webview {
+    use std::ffi::{c_char, c_void, CStr, CString};
+
+    use crepuscularity_gpui::{
+        canvas, px, AsyncApp, Bounds, Context, IntoElement, Pixels, Styled, WeakEntity, Window,
+    };
+    use objc2::rc::{Allocated, Retained};
+    use objc2::runtime::{AnyClass, AnyObject, NSObject};
+    use objc2::{
+        class, define_class, msg_send, sel, DefinedClass, Encode, Encoding, MainThreadMarker,
+        MainThreadOnly,
+    };
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    use super::StandaloneBrowserWindow;
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -554,375 +596,321 @@ pub mod macos_webview {
         pub size: CGSize,
     }
 
-    #[link(name = "objc")]
-    unsafe extern "C" {
-        fn objc_getClass(name: *const c_char) -> *mut c_void;
-        fn sel_registerName(name: *const c_char) -> *mut c_void;
-        fn objc_msgSend();
+    // SAFETY: NSRect is CGRect on both 64-bit macOS targets. objc2 selects
+    // objc_msgSend_stret for this return type on Intel and objc_msgSend on ARM.
+    unsafe impl Encode for CGRect {
+        const ENCODING: Encoding = Encoding::Struct(
+            "CGRect",
+            &[
+                Encoding::Struct("CGPoint", &[Encoding::Double, Encoding::Double]),
+                Encoding::Struct("CGSize", &[Encoding::Double, Encoding::Double]),
+            ],
+        );
     }
 
     #[link(name = "WebKit", kind = "framework")]
     unsafe extern "C" {}
 
-    pub struct NativeWebView {
-        pub raw: *mut c_void,
-        pub current_url: String,
+    struct Observation {
+        app: AsyncApp,
+        owner: WeakEntity<StandaloneBrowserWindow>,
+        tab_id: usize,
+        keys: [Retained<AnyObject>; 3],
     }
 
-    unsafe impl Send for NativeWebView {}
-    unsafe impl Sync for NativeWebView {}
+    define_class!(
+        // SAFETY: NSObject has no subclassing requirements. WebKit invokes
+        // these observations on the same main thread that installs them.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = Observation]
+        struct AlpenglowPageObserver;
 
-    static GLOBAL_WEBVIEW: Mutex<Option<NativeWebView>> = Mutex::new(None);
+        impl AlpenglowPageObserver {
+            #[unsafe(method(observeValueForKeyPath:ofObject:change:context:))]
+            fn page_changed(
+                &self,
+                _key: Option<&AnyObject>,
+                _object: Option<&AnyObject>,
+                _change: Option<&AnyObject>,
+                _context: *mut c_void,
+            ) {
+                // KVO may fire synchronously inside loadRequest:. Defer the GPUI
+                // update, then sample the *current* page, not an earlier event.
+                let observation = self.ivars();
+                let owner = observation.owner.clone();
+                let id = observation.tab_id;
+                observation.app.spawn(async move |cx| {
+                    let _ = owner.update(cx, |browser, cx| {
+                        let Some((url, title)) = browser.webviews.get(&id)
+                            .and_then(NativeWebView::completed_page) else {
+                            return;
+                        };
+                        if browser.complete_navigation(id, url, title) {
+                            cx.notify();
+                        }
+                    });
+                }).detach();
+            }
+        }
+    );
 
-    pub fn ensure_regular_activation_policy() {
+    pub(super) fn ensure_regular_activation_policy() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        // SAFETY: NSApplication is accessed on the main thread.
         unsafe {
-            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
-            if ns_app_cls.is_null() {
-                return;
-            }
-            let shared_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let app = shared_app(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
-            if app.is_null() {
-                return;
-            }
+            let app: Retained<AnyObject> = msg_send![class!(NSApplication), sharedApplication];
             // NSApplicationActivationPolicyRegular = 0
-            let set_policy: extern "C" fn(*mut c_void, *mut c_void, isize) -> bool =
-                std::mem::transmute(objc_msgSend as *const ());
-            set_policy(app, sel_registerName(c"setActivationPolicy:".as_ptr()), 0);
+            let _: bool = msg_send![&app, setActivationPolicy: 0isize];
         }
     }
 
-    pub fn attach_or_navigate(url: &str, x: f64, y: f64, width: f64, height: f64) {
+    fn host_view(window: &Window, _main: MainThreadMarker) -> Option<Retained<AnyObject>> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        let RawWindowHandle::AppKit(host) = handle.as_raw() else {
+            return None;
+        };
+        // SAFETY: GPUI lends this window's NSView for the lifetime of the
+        // handle. Retain it before the handle expires, only on the main thread.
+        unsafe { Retained::retain(host.ns_view.cast().as_ptr()) }
+    }
+
+    pub(super) fn focus_host(window: &Window) {
+        let Some(host) = MainThreadMarker::new().and_then(|main| host_view(window, main)) else {
+            return;
+        };
+        // SAFETY: the retained GPUI NSView belongs to this NSWindow. WebKit
+        // may still be its first responder after a click in the page.
         unsafe {
-            let ns_app_cls = objc_getClass(c"NSApplication".as_ptr());
-            if ns_app_cls.is_null() {
-                return;
+            let window: Option<Retained<AnyObject>> = msg_send![&host, window];
+            if let Some(window) = window {
+                let _: bool = msg_send![&window, makeFirstResponder: &*host];
             }
-            let shared_app: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let app = shared_app(ns_app_cls, sel_registerName(c"sharedApplication".as_ptr()));
-            if app.is_null() {
-                return;
+        }
+    }
+
+    fn ns_string(text: &CStr) -> Retained<AnyObject> {
+        // SAFETY: callers pass nul-terminated UTF-8 literals or Rust strings.
+        unsafe { msg_send![class!(NSString), stringWithUTF8String: text.as_ptr()] }
+    }
+
+    unsafe fn read_string(string: &AnyObject) -> Option<String> {
+        // SAFETY: the caller supplies an NSString. Copy its borrowed UTF-8
+        // storage before either the string or the autorelease pool goes away.
+        let text: *const c_char = unsafe { msg_send![string, UTF8String] };
+        if text.is_null() {
+            return None;
+        }
+        Some(
+            unsafe { CStr::from_ptr(text) }
+                .to_string_lossy()
+                .into_owned(),
+        )
+    }
+
+    pub(super) struct NativeWebView {
+        main: MainThreadMarker,
+        view: Retained<AnyObject>,
+        observer: Option<Retained<AlpenglowPageObserver>>,
+    }
+
+    impl NativeWebView {
+        fn frame(host: &AnyObject, viewport: Option<Bounds<Pixels>>) -> CGRect {
+            // SAFETY: host is the actual NSView supplied by GPUI.
+            let mut frame: CGRect = unsafe { msg_send![host, bounds] };
+            let flipped: bool = unsafe { msg_send![host, isFlipped] };
+            if let Some(bounds) = viewport {
+                frame.origin.x += bounds.origin.x.to_f64();
+                frame.origin.y += if flipped {
+                    bounds.origin.y.to_f64()
+                } else {
+                    frame.size.height - bounds.bottom().to_f64()
+                };
+                frame.size.width = bounds.size.width.to_f64();
+                frame.size.height = bounds.size.height.to_f64();
+            } else {
+                let top_bar_height = 38.0;
+                if flipped {
+                    frame.origin.y += top_bar_height;
+                }
+                frame.size.height = (frame.size.height - top_bar_height).max(0.0);
             }
+            frame
+        }
 
-            // Target the Browser window if available, otherwise keyWindow
-            let mut win: *mut c_void = std::ptr::null_mut();
-            let windows_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let windows = windows_fn(app, sel_registerName(c"windows".as_ptr()));
-            if !windows.is_null() {
-                let count_fn: extern "C" fn(*mut c_void, *mut c_void) -> usize =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let count = count_fn(windows, sel_registerName(c"count".as_ptr()));
-                let obj_at_fn: extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let title_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let utf8_fn: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
-                    std::mem::transmute(objc_msgSend as *const ());
+        pub(super) fn new(window: &Window, viewport: Option<Bounds<Pixels>>) -> Option<Self> {
+            let main = MainThreadMarker::new()?;
+            let host = host_view(window, main)?;
+            let frame = Self::frame(&host, viewport);
+            let class = AnyClass::get(c"WKWebView")?;
+            // SAFETY: initWithFrame: creates a WKWebView with the default
+            // configuration. Retained owns the +1 independently of addSubview:.
+            unsafe {
+                let allocated: Allocated<AnyObject> = msg_send![class, alloc];
+                let view: Option<Retained<AnyObject>> = msg_send![allocated, initWithFrame: frame];
+                let view = view?;
+                let _: () = msg_send![&view, setAutoresizingMask: 18usize]; // width + height
+                let _: () = msg_send![&view, setWantsLayer: true];
+                let layer: Option<Retained<AnyObject>> = msg_send![&view, layer];
+                if let Some(layer) = layer {
+                    let _: () = msg_send![&layer, setMasksToBounds: true];
+                }
+                let _: () = msg_send![&host, addSubview: &*view];
+                Some(Self {
+                    main,
+                    view,
+                    observer: None,
+                })
+            }
+        }
 
-                for i in 0..count {
-                    let w = obj_at_fn(windows, sel_registerName(c"objectAtIndex:".as_ptr()), i);
-                    if !w.is_null() {
-                        let t_obj = title_fn(w, sel_registerName(c"title".as_ptr()));
-                        if !t_obj.is_null() {
-                            let utf8 = utf8_fn(t_obj, sel_registerName(c"UTF8String".as_ptr()));
-                            if !utf8.is_null() {
-                                let title_str = std::ffi::CStr::from_ptr(utf8).to_string_lossy();
-                                if title_str.contains("Browser") {
-                                    win = w;
-                                    break;
-                                }
-                            }
-                        }
+        pub(super) fn observe(&mut self, tab_id: usize, cx: &Context<StandaloneBrowserWindow>) {
+            let allocated = AlpenglowPageObserver::alloc(self.main).set_ivars(Observation {
+                app: cx.to_async(),
+                owner: cx.weak_entity(),
+                tab_id,
+                keys: [c"loading", c"URL", c"title"].map(ns_string),
+            });
+            // SAFETY: all three WKWebView properties support KVO. We retain
+            // the observer and remove each registration before releasing it.
+            unsafe {
+                let observer: Retained<AlpenglowPageObserver> = msg_send![super(allocated), init];
+                for key in &observer.ivars().keys {
+                    let _: () = msg_send![&self.view,
+                        addObserver: &*observer,
+                        forKeyPath: &**key,
+                        options: 0usize,
+                        context: std::ptr::null_mut::<c_void>()
+                    ];
+                }
+                self.observer = Some(observer);
+            }
+        }
+
+        pub(super) fn load(&self, url: &str) {
+            let Ok(url) = CString::new(url) else {
+                return;
+            };
+            let text = ns_string(&url);
+            // SAFETY: build the NSURLRequest only from a non-nil NSURL and
+            // hand it to this tab's retained WKWebView on the main thread.
+            unsafe {
+                let url: Option<Retained<AnyObject>> =
+                    msg_send![class!(NSURL), URLWithString: &*text];
+                let Some(url) = url else {
+                    return;
+                };
+                let request: Retained<AnyObject> =
+                    msg_send![class!(NSURLRequest), requestWithURL: &*url];
+                let _: Option<Retained<AnyObject>> = msg_send![&self.view, loadRequest: &*request];
+            }
+        }
+
+        fn completed_page(&self) -> Option<(String, Option<String>)> {
+            // SAFETY: URL and title are nullable WKWebView properties. Read
+            // the final URL and title together, never a provisional redirect.
+            unsafe {
+                let loading: bool = msg_send![&self.view, isLoading];
+                if loading {
+                    return None;
+                }
+                let url: Option<Retained<AnyObject>> = msg_send![&self.view, URL];
+                let url = url?;
+                let text: Option<Retained<AnyObject>> = msg_send![&url, absoluteString];
+                let title: Option<Retained<AnyObject>> = msg_send![&self.view, title];
+                Some((
+                    read_string(text.as_deref()?)?,
+                    title.as_deref().and_then(|s| read_string(s)),
+                ))
+            }
+        }
+
+        pub(super) fn set_hidden(&self, hidden: bool) {
+            // SAFETY: this main-thread-only owner holds a live NSView subclass.
+            let _: () = unsafe { msg_send![&self.view, setHidden: hidden] };
+        }
+
+        pub(super) fn go_back(&self) {
+            // SAFETY: WKWebView returns a nullable WKNavigation.
+            let _: Option<Retained<AnyObject>> = unsafe { msg_send![&self.view, goBack] };
+        }
+
+        pub(super) fn go_forward(&self) {
+            // SAFETY: WKWebView returns a nullable WKNavigation.
+            let _: Option<Retained<AnyObject>> = unsafe { msg_send![&self.view, goForward] };
+        }
+
+        pub(super) fn reload(&self) {
+            // SAFETY: WKWebView returns a nullable WKNavigation.
+            let _: Option<Retained<AnyObject>> = unsafe { msg_send![&self.view, reload] };
+        }
+
+        pub(super) fn set_zoom(&self, zoom: f64) {
+            // SAFETY: setPageZoom: takes a CGFloat and is available from macOS 11.
+            unsafe {
+                let supported: bool = msg_send![&self.view, respondsToSelector: sel!(setPageZoom:)];
+                if supported {
+                    let _: () = msg_send![&self.view, setPageZoom: zoom];
+                }
+            }
+        }
+    }
+
+    impl Drop for NativeWebView {
+        fn drop(&mut self) {
+            // SAFETY: both objects are still retained here. Unregister KVO
+            // before stopping the load, then let Retained release our +1.
+            unsafe {
+                if let Some(observer) = &self.observer {
+                    for key in &observer.ivars().keys {
+                        let _: () =
+                            msg_send![&self.view, removeObserver: &**observer, forKeyPath: &**key];
                     }
                 }
+                let _: () = msg_send![&self.view, stopLoading];
+                let _: () = msg_send![&self.view, removeFromSuperview];
             }
+        }
+    }
 
-            if win.is_null() {
-                let key_window: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                    std::mem::transmute(objc_msgSend as *const ());
-                win = key_window(app, sel_registerName(c"keyWindow".as_ptr()));
-            }
-            if win.is_null() && !windows.is_null() {
-                let first_obj: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                    std::mem::transmute(objc_msgSend as *const ());
-                win = first_obj(windows, sel_registerName(c"firstObject".as_ptr()));
-            }
-            if win.is_null() {
-                return;
-            }
-
-            let content_view_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                std::mem::transmute(objc_msgSend as *const ());
-            let content_view = content_view_fn(win, sel_registerName(c"contentView".as_ptr()));
-            if content_view.is_null() {
-                return;
-            }
-
-            let is_flipped_fn: extern "C" fn(*mut c_void, *mut c_void) -> bool =
-                std::mem::transmute(objc_msgSend as *const ());
-            let is_flipped = is_flipped_fn(content_view, sel_registerName(c"isFlipped".as_ptr()));
-
-            let bounds_fn: extern "C" fn(*mut c_void, *mut c_void) -> CGRect =
-                std::mem::transmute(objc_msgSend as *const ());
-            let bounds = bounds_fn(content_view, sel_registerName(c"bounds".as_ptr()));
-            let top_bar_height = 38.0;
-            let actual_y = if y > 0.0 {
-                y
-            } else if is_flipped {
-                top_bar_height
-            } else {
-                0.0
-            };
-            let w = if width > 0.0 {
-                width
-            } else {
-                bounds.size.width
-            };
-            let h = if height > 0.0 {
-                height
-            } else {
-                (bounds.size.height - top_bar_height).max(50.0)
-            };
-
-            let mut guard = GLOBAL_WEBVIEW.lock().unwrap();
-            let frame = CGRect {
-                origin: CGPoint { x, y: actual_y },
-                size: CGSize {
-                    width: w,
-                    height: h,
-                },
-            };
-
-            let webview_ptr = if let Some(ref mut wv) = *guard {
-                let set_frame: extern "C" fn(*mut c_void, *mut c_void, CGRect) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                set_frame(wv.raw, sel_registerName(c"setFrame:".as_ptr()), frame);
-                let set_hidden: extern "C" fn(*mut c_void, *mut c_void, bool) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                set_hidden(wv.raw, sel_registerName(c"setHidden:".as_ptr()), false);
-                wv.raw
-            } else {
-                let wk_cls = objc_getClass(c"WKWebView".as_ptr());
-                if wk_cls.is_null() {
-                    return;
-                }
-                let alloc_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let allocated = alloc_fn(wk_cls, sel_registerName(c"alloc".as_ptr()));
-
-                let init_with_frame: extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    CGRect,
-                ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-                let wv = init_with_frame(
-                    allocated,
-                    sel_registerName(c"initWithFrame:".as_ptr()),
-                    frame,
-                );
-                if wv.is_null() {
-                    return;
-                }
-
-                let set_autoresize: extern "C" fn(*mut c_void, *mut c_void, usize) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                set_autoresize(wv, sel_registerName(c"setAutoresizingMask:".as_ptr()), 18);
-
-                let set_wants_layer: extern "C" fn(*mut c_void, *mut c_void, bool) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                set_wants_layer(wv, sel_registerName(c"setWantsLayer:".as_ptr()), true);
-
-                let layer_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                    std::mem::transmute(objc_msgSend as *const ());
-                let layer = layer_fn(wv, sel_registerName(c"layer".as_ptr()));
-                if !layer.is_null() {
-                    let set_corner_radius: extern "C" fn(*mut c_void, *mut c_void, f64) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    set_corner_radius(layer, sel_registerName(c"setCornerRadius:".as_ptr()), 0.0);
-                    let set_masks: extern "C" fn(*mut c_void, *mut c_void, bool) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    set_masks(layer, sel_registerName(c"setMasksToBounds:".as_ptr()), true);
-                }
-
-                let add_subview: extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
-                    std::mem::transmute(objc_msgSend as *const ());
-                add_subview(content_view, sel_registerName(c"addSubview:".as_ptr()), wv);
-
-                *guard = Some(NativeWebView {
-                    raw: wv,
-                    current_url: String::new(),
+    // The reader helper is not a StandaloneBrowserWindow. Keep its native
+    // view in the hosting element's state, not in another window's tab map.
+    pub(super) fn embedded_page(url: String) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, _, window, cx| {
+                let state = window.use_state(cx, |_, _| None::<(NativeWebView, String)>);
+                state.update(cx, |state, _| {
+                    if let Some((page, requested)) = state {
+                        if let Some(host) = host_view(window, page.main) {
+                            let frame = NativeWebView::frame(&host, Some(bounds));
+                            // SAFETY: the element's WKWebView is retained by this state.
+                            let _: () = unsafe { msg_send![&page.view, setFrame: frame] };
+                        }
+                        if *requested != url {
+                            page.load(&url);
+                            *requested = url;
+                        }
+                    } else if let Some(page) = NativeWebView::new(window, Some(bounds)) {
+                        page.load(&url);
+                        *state = Some((page, url));
+                    }
                 });
-                wv
-            };
-
-            let should_load = guard
-                .as_ref()
-                .map(|wv| wv.current_url != url)
-                .unwrap_or(true);
-
-            if should_load {
-                let ns_str_cls = objc_getClass(c"NSString".as_ptr());
-                let str_with_utf8: extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *const c_char,
-                ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-                let c_url = CString::new(url).unwrap_or_default();
-                let ns_url_str = str_with_utf8(
-                    ns_str_cls,
-                    sel_registerName(c"stringWithUTF8String:".as_ptr()),
-                    c_url.as_ptr(),
-                );
-
-                let ns_url_cls = objc_getClass(c"NSURL".as_ptr());
-                let url_with_str: extern "C" fn(
-                    *mut c_void,
-                    *mut c_void,
-                    *mut c_void,
-                ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-                let ns_url = url_with_str(
-                    ns_url_cls,
-                    sel_registerName(c"URLWithString:".as_ptr()),
-                    ns_url_str,
-                );
-
-                if !ns_url.is_null() {
-                    let ns_req_cls = objc_getClass(c"NSURLRequest".as_ptr());
-                    let req_with_url: extern "C" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                    ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-                    let req = req_with_url(
-                        ns_req_cls,
-                        sel_registerName(c"requestWithURL:".as_ptr()),
-                        ns_url,
-                    );
-
-                    let load_req: extern "C" fn(
-                        *mut c_void,
-                        *mut c_void,
-                        *mut c_void,
-                    ) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
-                    load_req(webview_ptr, sel_registerName(c"loadRequest:".as_ptr()), req);
-                }
-
-                if let Some(ref mut wv) = *guard {
-                    wv.current_url = url.to_string();
-                }
-            }
-        }
-    }
-
-    pub fn detach() {
-        if let Ok(mut guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(wv) = guard.take() {
-                unsafe {
-                    let remove: extern "C" fn(*mut c_void, *mut c_void) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    remove(wv.raw, sel_registerName(c"removeFromSuperview".as_ptr()));
-                }
-            }
-        }
-    }
-
-    pub fn set_hidden(hidden: bool) {
-        if let Ok(guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(ref wv) = *guard {
-                unsafe {
-                    let set_hidden_fn: extern "C" fn(*mut c_void, *mut c_void, bool) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    set_hidden_fn(wv.raw, sel_registerName(c"setHidden:".as_ptr()), hidden);
-                }
-            }
-        }
-    }
-
-    pub fn go_back() {
-        if let Ok(guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(ref wv) = *guard {
-                unsafe {
-                    let go_back_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    go_back_fn(wv.raw, sel_registerName(c"goBack".as_ptr()));
-                }
-            }
-        }
-    }
-
-    pub fn go_forward() {
-        if let Ok(guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(ref wv) = *guard {
-                unsafe {
-                    let go_fwd_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    go_fwd_fn(wv.raw, sel_registerName(c"goForward".as_ptr()));
-                }
-            }
-        }
-    }
-
-    pub fn reload() {
-        if let Ok(guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(ref wv) = *guard {
-                unsafe {
-                    let reload_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    reload_fn(wv.raw, sel_registerName(c"reload".as_ptr()));
-                }
-            }
-        }
-    }
-
-    pub fn set_zoom(zoom: f64) {
-        if let Ok(guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(ref wv) = *guard {
-                unsafe {
-                    let set_zoom_fn: extern "C" fn(*mut c_void, *mut c_void, f64) =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    set_zoom_fn(wv.raw, sel_registerName(c"setPageZoom:".as_ptr()), zoom);
-                }
-            }
-        }
-    }
-
-    pub fn current_title() -> Option<String> {
-        if let Ok(guard) = GLOBAL_WEBVIEW.lock() {
-            if let Some(ref wv) = *guard {
-                unsafe {
-                    let title_fn: extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
-                        std::mem::transmute(objc_msgSend as *const ());
-                    let title_obj = title_fn(wv.raw, sel_registerName(c"title".as_ptr()));
-                    if !title_obj.is_null() {
-                        let utf8_fn: extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
-                            std::mem::transmute(objc_msgSend as *const ());
-                        let utf8 = utf8_fn(title_obj, sel_registerName(c"UTF8String".as_ptr()));
-                        if !utf8.is_null() {
-                            let title =
-                                std::ffi::CStr::from_ptr(utf8).to_string_lossy().to_string();
-                            if !title.is_empty() {
-                                return Some(title);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
+            },
+        )
+        .absolute()
+        .top(px(4.))
+        .left(px(14.))
+        .right(px(14.))
+        .bottom(px(14.))
     }
 }
 
 pub fn ensure_regular_activation_policy() {
     #[cfg(target_os = "macos")]
     macos_webview::ensure_regular_activation_policy();
-}
-
-pub fn detach_native_webview() {
-    #[cfg(target_os = "macos")]
-    macos_webview::detach();
 }
 
 /// Pages are rendered only by the macOS WKWebView. Elsewhere the standalone
@@ -935,57 +923,12 @@ const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
     "Ctrl+"
 };
 
-pub fn set_native_webview_hidden(hidden: bool) {
-    #[cfg(target_os = "macos")]
-    macos_webview::set_hidden(hidden);
-    #[cfg(not(target_os = "macos"))]
-    let _ = hidden; // no native web view to hide
-}
-
-pub fn browser_go_back() {
-    #[cfg(target_os = "macos")]
-    macos_webview::go_back();
-}
-
-pub fn browser_go_forward() {
-    #[cfg(target_os = "macos")]
-    macos_webview::go_forward();
-}
-
-pub fn browser_reload() {
-    #[cfg(target_os = "macos")]
-    macos_webview::reload();
-}
-
-pub fn browser_set_zoom(zoom: f64) {
-    #[cfg(target_os = "macos")]
-    macos_webview::set_zoom(zoom);
-    #[cfg(not(target_os = "macos"))]
-    let _ = zoom; // no native web view to zoom; callers check NATIVE_WEBVIEW
-}
-
-pub fn browser_current_title() -> Option<String> {
-    #[cfg(target_os = "macos")]
-    {
-        macos_webview::current_title()
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        None
-    }
-}
-
 /// Renders the minimal Internal Browser viewport.
 ///
 /// On macOS, attaches the native WKWebView directly into the window canvas.
 /// On Linux or fallback, renders a clean full-bleed web page view without clutter.
 pub fn render_internal_browser(page: &InternalBrowserPage, _engine: &BrowserEngineStatus) -> Div {
-    #[cfg(target_os = "macos")]
-    {
-        macos_webview::attach_or_navigate(&page.url, 14.0, 14.0, 722.0, 405.0);
-    }
-
-    div()
+    let reader = div()
         .w_full()
         .h_full()
         .px(px(14.))
@@ -1041,13 +984,22 @@ pub fn render_internal_browser(page: &InternalBrowserPage, _engine: &BrowserEngi
                         .text_color(rgb(Theme::TEXT_SECONDARY))
                         .child(paragraph.clone())
                 })),
-        )
+        );
+    #[cfg(target_os = "macos")]
+    let reader = reader
+        .relative()
+        .child(macos_webview::embedded_page(page.url.clone()));
+    reader
 }
 
 /// Dedicated Browser Window hosting Safari compact-mode tabs and full-bleed WebKit webview.
 pub struct StandaloneBrowserWindow {
     pub tabs: Vec<BrowserTabDisplay>,
     pub active_tab: usize,
+    next_tab_id: usize,
+    // Lazily retain each visited tab's page and its own WebKit back/forward list.
+    #[cfg(target_os = "macos")]
+    webviews: std::collections::HashMap<usize, macos_webview::NativeWebView>,
     pub command_bar_open: bool,
     pub command_query: String,
     pub command_selected: usize,
@@ -1078,26 +1030,17 @@ impl StandaloneBrowserWindow {
     pub fn with_focus(initial_url: Option<String>, focus_handle: Option<FocusHandle>) -> Self {
         let initial = initial_url.unwrap_or_else(|| "https://docs.rs".to_string());
         let tabs = vec![
-            BrowserTabDisplay {
-                title: "Docs.rs".to_string(),
-                url: initial.clone(),
-                is_active: true,
-            },
-            BrowserTabDisplay {
-                title: "GitHub".to_string(),
-                url: "https://github.com".to_string(),
-                is_active: false,
-            },
-            BrowserTabDisplay {
-                title: "Rust".to_string(),
-                url: "https://www.rust-lang.org".to_string(),
-                is_active: false,
-            },
+            BrowserTabDisplay::new(0, initial.clone(), true),
+            BrowserTabDisplay::new(1, "https://github.com".to_string(), false),
+            BrowserTabDisplay::new(2, "https://www.rust-lang.org".to_string(), false),
         ];
         let command_bar_open = std::env::var_os("ALPENGLOWED_BROWSER_CMD_BAR").is_some();
         Self {
+            next_tab_id: tabs.len(),
             tabs,
             active_tab: 0,
+            #[cfg(target_os = "macos")]
+            webviews: std::collections::HashMap::new(),
             command_bar_open,
             command_query: String::new(),
             command_selected: 0,
@@ -1122,54 +1065,72 @@ impl StandaloneBrowserWindow {
             .unwrap_or_else(|| "https://docs.rs".to_string())
     }
 
-    pub fn navigate(&mut self, url: String) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.title = slugify_domain(&url);
-            tab.url = url.clone();
-        }
-        if !self.history.first().map(|h| h == &url).unwrap_or(false) {
+    fn record_visit(&mut self, url: String) {
+        if self.history.first() != Some(&url) {
             self.history.insert(0, url);
         }
+    }
+
+    pub fn navigate(&mut self, url: String) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.title = tab_title(&url);
+            tab.url = url.clone();
+            tab.load_requested = true;
+            self.record_visit(url);
+        }
         self.editing_url = false;
-        self.command_bar_open = false;
+        self.dismiss_command_bar();
         self.copied_toast = false;
+    }
+
+    // WebKit is reporting a destination, not asking us to load it. In particular,
+    // don't dismiss an input the user opened while the page was loading.
+    fn complete_navigation(&mut self, id: usize, url: String, title: Option<String>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
+        if tab.load_requested || url.is_empty() {
+            return false;
+        }
+        let title = title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| tab_title(&url));
+        if tab.url == url && tab.title == title {
+            return false;
+        }
+        tab.title = title;
+        if tab.url != url {
+            tab.url = url.clone();
+            if tab.is_active {
+                self.copied_toast = false;
+            }
+            self.record_visit(url);
+        }
+        true
     }
 
     pub fn new_tab(&mut self, url: Option<String>) {
         let target = url.unwrap_or_else(|| "https://docs.rs".to_string());
-        for tab in &mut self.tabs {
-            tab.is_active = false;
-        }
-        let id = self.tabs.len() + 1;
-        self.tabs.push(BrowserTabDisplay {
-            title: format!("Tab {id}"),
-            url: target.clone(),
-            is_active: true,
-        });
-        self.active_tab = self.tabs.len() - 1;
-        self.editing_url = false;
-        self.command_bar_open = false;
-        self.copied_toast = false;
+        self.tabs
+            .push(BrowserTabDisplay::new(self.next_tab_id, target, true));
+        self.next_tab_id += 1;
+        self.switch_tab(self.tabs.len() - 1);
     }
 
     pub fn close_tab(&mut self, idx: usize) {
-        if self.tabs.len() <= 1 {
-            if let Some(tab) = self.tabs.first_mut() {
-                tab.title = "Docs.rs".to_string();
-                tab.url = "https://docs.rs".to_string();
-            }
+        if idx >= self.tabs.len() {
             return;
         }
-        if idx < self.tabs.len() {
-            self.tabs.remove(idx);
-            if self.active_tab >= self.tabs.len() {
-                self.active_tab = self.tabs.len().saturating_sub(1);
-            }
-            for (i, tab) in self.tabs.iter_mut().enumerate() {
-                tab.is_active = i == self.active_tab;
-            }
+        #[cfg(target_os = "macos")]
+        self.webviews.remove(&self.tabs[idx].id);
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() {
+            self.new_tab(None);
+        } else if self.active_tab == idx {
+            self.switch_tab(idx.min(self.tabs.len() - 1));
+        } else if idx < self.active_tab {
+            self.active_tab -= 1;
         }
-        self.copied_toast = false;
     }
 
     pub fn switch_tab(&mut self, idx: usize) {
@@ -1179,9 +1140,48 @@ impl StandaloneBrowserWindow {
                 tab.is_active = i == idx;
             }
             self.editing_url = false;
-            self.command_bar_open = false;
+            self.dismiss_command_bar();
             self.copied_toast = false;
         }
+    }
+
+    fn toggle_url_editing(&mut self) {
+        self.editing_url = !self.editing_url;
+        if self.editing_url {
+            self.dismiss_command_bar();
+            self.url_input = self.active_url();
+        }
+    }
+
+    fn dismiss_command_bar(&mut self) {
+        self.command_bar_open = false;
+        self.command_query.clear();
+        self.command_selected = 0;
+    }
+
+    fn toggle_command_bar(&mut self) {
+        self.editing_url = false;
+        self.command_bar_open = !self.command_bar_open;
+    }
+
+    fn command_bar_shortcut(&mut self) {
+        if self.command_bar_open {
+            self.dismiss_command_bar();
+        } else {
+            self.toggle_command_bar();
+        }
+    }
+
+    fn append_input(&mut self, text: &str) -> bool {
+        if self.command_bar_open {
+            self.command_query.push_str(text);
+            self.command_selected = 0;
+        } else if self.editing_url {
+            self.url_input.push_str(text);
+        } else {
+            return false;
+        }
+        true
     }
 
     pub fn next_tab(&mut self) {
@@ -1202,45 +1202,84 @@ impl StandaloneBrowserWindow {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn show_native_page(&mut self, window: &Window, cx: &Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        for (&id, view) in &self.webviews {
+            view.set_hidden(self.command_bar_open || id != tab.id);
+        }
+        if self.command_bar_open {
+            return;
+        }
+        let view = match self.webviews.entry(tab.id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Some(mut view) = macos_webview::NativeWebView::new(window, None) else {
+                    return;
+                };
+                view.observe(tab.id, cx);
+                if self.zoom != 1.0 {
+                    view.set_zoom(self.zoom);
+                }
+                entry.insert(view)
+            }
+        };
+        if let Some(url) = tab.take_load_request() {
+            view.load(url);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn active_webview(&self) -> Option<&macos_webview::NativeWebView> {
+        let tab = self.tabs.get(self.active_tab)?;
+        self.webviews.get(&tab.id)
+    }
+
     // Navigation and zoom act on the native web view, so they are disabled
     // where there is none rather than changing state that nothing renders.
     pub fn go_back(&mut self) {
-        if NATIVE_WEBVIEW {
-            browser_go_back();
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.active_webview() {
+            view.go_back();
         }
     }
 
     pub fn go_forward(&mut self) {
-        if NATIVE_WEBVIEW {
-            browser_go_forward();
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.active_webview() {
+            view.go_forward();
         }
     }
 
     pub fn reload(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.active_webview() {
+            view.reload();
+        }
+    }
+
+    fn set_zoom(&mut self, zoom: f64) {
         if NATIVE_WEBVIEW {
-            browser_reload();
+            self.zoom = zoom.clamp(0.5, 2.5);
+            #[cfg(target_os = "macos")]
+            for view in self.webviews.values() {
+                view.set_zoom(self.zoom);
+            }
         }
     }
 
     pub fn zoom_in(&mut self) {
-        if NATIVE_WEBVIEW {
-            self.zoom = (self.zoom + 0.1).min(2.5);
-            browser_set_zoom(self.zoom);
-        }
+        self.set_zoom(self.zoom + 0.1);
     }
 
     pub fn zoom_out(&mut self) {
-        if NATIVE_WEBVIEW {
-            self.zoom = (self.zoom - 0.1).max(0.5);
-            browser_set_zoom(self.zoom);
-        }
+        self.set_zoom(self.zoom - 0.1);
     }
 
     pub fn reset_zoom(&mut self) {
-        if NATIVE_WEBVIEW {
-            self.zoom = 1.0;
-            browser_set_zoom(1.0);
-        }
+        self.set_zoom(1.0);
     }
 
     pub fn toggle_bookmark(&mut self) {
@@ -1305,9 +1344,6 @@ impl StandaloneBrowserWindow {
             plugin::browser_search_url("duckduckgo", q)
         };
         self.navigate(target_url);
-        self.command_bar_open = false;
-        self.command_query.clear();
-        self.editing_url = false;
     }
 
     pub fn omnibar_candidates(&self) -> Vec<OmnibarCandidate> {
@@ -1453,8 +1489,7 @@ impl StandaloneBrowserWindow {
     }
 
     fn execute_omnibar_action(&mut self, action: OmnibarAction) -> Option<ClipboardItem> {
-        self.command_bar_open = false;
-        self.command_query.clear();
+        self.dismiss_command_bar();
         match action {
             OmnibarAction::Navigate(url) => self.navigate(url),
             OmnibarAction::SwitchTab(idx) => self.switch_tab(idx),
@@ -1512,19 +1547,14 @@ impl Render for StandaloneBrowserWindow {
         let zoom_pct = (self.zoom * 100.0).round() as u32;
 
         #[cfg(target_os = "macos")]
-        {
-            if !self.command_bar_open {
-                macos_webview::attach_or_navigate(&active_url, 0.0, 0.0, 0.0, 0.0);
-                macos_webview::set_hidden(false);
-            } else {
-                macos_webview::set_hidden(true);
-            }
-        }
+        self.show_native_page(window, cx);
 
         let candidates = self.omnibar_candidates();
 
-        if (self.editing_url || self.command_bar_open) && self.focus_handle.is_some() {
+        if self.editing_url || self.command_bar_open {
             if let Some(ref fh) = self.focus_handle {
+                #[cfg(target_os = "macos")]
+                macos_webview::focus_host(window);
                 fh.focus(window);
             }
         }
@@ -1556,17 +1586,11 @@ impl Render for StandaloneBrowserWindow {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &BrowserFocusUrl, _, cx| {
-                this.editing_url = !this.editing_url;
-                if this.editing_url {
-                    this.url_input = this.active_url();
-                }
+                this.toggle_url_editing();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &BrowserToggleCmdBar, _, cx| {
-                this.command_bar_open = !this.command_bar_open;
-                if !this.command_bar_open {
-                    this.command_query.clear();
-                }
+                this.command_bar_shortcut();
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &BrowserGoBack, _, cx| {
@@ -1643,8 +1667,7 @@ impl Render for StandaloneBrowserWindow {
             }))
             .on_action(cx.listener(|this, _: &BrowserEscape, _, cx| {
                 if this.command_bar_open {
-                    this.command_bar_open = false;
-                    this.command_query.clear();
+                    this.dismiss_command_bar();
                     cx.notify();
                 } else if this.editing_url {
                     this.editing_url = false;
@@ -1658,19 +1681,11 @@ impl Render for StandaloneBrowserWindow {
                 // Modifiers (Cmd / Ctrl)
                 if mods.platform || mods.control {
                     if key == "v" {
-                        if let Some(item) = cx.read_from_clipboard() {
-                            if let Some(text) = item.text() {
-                                if this.command_bar_open {
-                                    this.command_query.push_str(&text);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                    return;
-                                } else if this.editing_url {
-                                    this.url_input.push_str(&text);
-                                    cx.notify();
-                                    cx.stop_propagation();
-                                    return;
-                                }
+                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                            if this.append_input(&text) {
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
                             }
                         }
                     }
@@ -1707,19 +1722,13 @@ impl Render for StandaloneBrowserWindow {
                         return;
                     }
                     if key == "l" {
-                        this.editing_url = !this.editing_url;
-                        if this.editing_url {
-                            this.url_input = this.active_url();
-                        }
+                        this.toggle_url_editing();
                         cx.notify();
                         cx.stop_propagation();
                         return;
                     }
                     if key == "k" || key == "space" {
-                        this.command_bar_open = !this.command_bar_open;
-                        if !this.command_bar_open {
-                            this.command_query.clear();
-                        }
+                        this.command_bar_shortcut();
                         cx.notify();
                         cx.stop_propagation();
                         return;
@@ -1778,8 +1787,7 @@ impl Render for StandaloneBrowserWindow {
 
                 if key == "escape" {
                     if this.command_bar_open {
-                        this.command_bar_open = false;
-                        this.command_query.clear();
+                        this.dismiss_command_bar();
                         cx.notify();
                         cx.stop_propagation();
                         return;
@@ -1791,16 +1799,6 @@ impl Render for StandaloneBrowserWindow {
                         return;
                     }
                 }
-
-                let typed_char: Option<String> = if let Some(ch) = event.keystroke.key_char.as_deref() {
-                    Some(ch.to_string())
-                } else if key == "space" {
-                    Some(" ".to_string())
-                } else if key.chars().count() == 1 && !key.chars().all(|c| c.is_control()) {
-                    Some(key.to_string())
-                } else {
-                    None
-                };
 
                 if this.editing_url {
                     if key == "enter" {
@@ -1815,14 +1813,6 @@ impl Render for StandaloneBrowserWindow {
                         cx.notify();
                         cx.stop_propagation();
                         return;
-                    }
-                    if !mods.platform && !mods.control && !mods.alt {
-                        if let Some(ch) = typed_char.as_deref() {
-                            this.url_input.push_str(ch);
-                            cx.notify();
-                            cx.stop_propagation();
-                            return;
-                        }
                     }
                 }
 
@@ -1861,13 +1851,21 @@ impl Render for StandaloneBrowserWindow {
                         cx.stop_propagation();
                         return;
                     }
-                    if !mods.platform && !mods.control && !mods.alt {
-                        if let Some(ch) = typed_char.as_deref() {
-                            this.command_query.push_str(ch);
-                            this.command_selected = 0;
-                            cx.notify();
-                            cx.stop_propagation();
+                }
+
+                if !mods.platform && !mods.control && !mods.alt {
+                    let text = event.keystroke.key_char.as_deref().or_else(|| {
+                        if key == "space" {
+                            Some(" ")
+                        } else if key.chars().count() == 1 && !key.chars().all(char::is_control) {
+                            Some(key)
+                        } else {
+                            None
                         }
+                    });
+                    if text.is_some_and(|text| this.append_input(text)) {
+                        cx.notify();
+                        cx.stop_propagation();
                     }
                 }
             }))
@@ -1993,8 +1991,7 @@ impl Render for StandaloneBrowserWindow {
                                                     .text_color(rgb(TC_TEXT))
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.editing_url = true;
-                                                        this.url_input = this.active_url();
+                                                        this.toggle_url_editing();
                                                         cx.notify();
                                                     }))
                                                     .child(tab.url.clone()),
@@ -2050,6 +2047,7 @@ impl Render for StandaloneBrowserWindow {
                                                 .text_color(rgb(TC_TEXT_FAINT))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.close_tab(idx);
                                                     cx.notify();
                                                 }))
@@ -2087,6 +2085,7 @@ impl Render for StandaloneBrowserWindow {
                                                 .text_color(rgb(TC_TEXT_FAINT))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
                                                     this.close_tab(idx);
                                                     cx.notify();
                                                 }))
@@ -2194,7 +2193,7 @@ impl Render for StandaloneBrowserWindow {
                                     .gap(px(4.))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.command_bar_open = !this.command_bar_open;
+                                        this.toggle_command_bar();
                                         cx.notify();
                                     }))
                                     .child(icons::sf_icon(SfSymbol::MagnifyingGlass, 9.5, TC_TEXT_DIM))
@@ -2289,8 +2288,7 @@ impl Render for StandaloneBrowserWindow {
                                         .inset_0()
                                         .bg(rgba(0x000000a0))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.command_bar_open = false;
-                                            this.command_query.clear();
+                                            this.dismiss_command_bar();
                                             cx.notify();
                                         })),
                                 )
@@ -2631,6 +2629,144 @@ mod tests {
         let status = detect_browser_engine();
         assert!(!status.engine_name.is_empty());
         assert!(!status.install_command.is_empty());
+    }
+
+    #[test]
+    fn initial_tab_names_the_quicklink_when_it_becomes_inactive() {
+        let mut win =
+            StandaloneBrowserWindow::new(Some("https://www.example.org/start?q=1".into()));
+        win.switch_tab(1);
+        assert_eq!(win.tabs[0].title, "example.org");
+        assert_eq!(StandaloneBrowserWindow::new(None).tabs[0].title, "Docs.rs");
+    }
+
+    #[test]
+    fn closing_an_inactive_tab_preserves_the_selected_page_and_draft() {
+        let mut win = StandaloneBrowserWindow::new(None);
+        win.switch_tab(1);
+        win.toggle_url_editing();
+        win.append_input("/draft");
+        win.close_tab(0);
+        assert_eq!(win.active_tab, 0);
+        assert_eq!(win.active_url(), "https://github.com");
+        assert!(win.tabs[0].is_active && !win.tabs[1].is_active);
+        win.close_tab(1);
+        win.close_tab(1); // A stale index must not reset the only remaining tab.
+        assert_eq!(win.active_url(), "https://github.com");
+        assert!(win.editing_url);
+        assert_eq!(win.url_input, "https://github.com/draft");
+    }
+
+    #[test]
+    fn command_and_address_input_never_compete_for_text() {
+        let mut win = StandaloneBrowserWindow::new(None);
+        win.toggle_url_editing();
+        win.command_bar_shortcut();
+        assert!(win.command_bar_open && !win.editing_url);
+        assert!(win.append_input("example.org"));
+        assert_eq!(win.command_query, "example.org");
+        assert_eq!(win.url_input, "https://docs.rs");
+
+        win.toggle_command_bar(); // The button hides and reopens the same query.
+        assert!(!win.append_input("ignored"));
+        win.toggle_command_bar();
+        assert_eq!(win.command_query, "example.org");
+        win.command_selected = 1;
+        win.command_bar_shortcut();
+        assert!(win.command_query.is_empty());
+        assert_eq!(win.command_selected, 0);
+
+        win.toggle_url_editing();
+        win.toggle_command_bar();
+        assert!(win.command_bar_open && !win.editing_url);
+        win.toggle_url_editing();
+        assert!(win.editing_url && !win.command_bar_open);
+        assert!(win.append_input("/gpui"));
+        assert_eq!(win.url_input, "https://docs.rs/gpui");
+    }
+
+    #[test]
+    fn completed_redirect_link_and_history_moves_are_not_new_load_requests() {
+        let mut win = StandaloneBrowserWindow::new(None);
+        let id = win.tabs[0].id;
+        assert_eq!(win.tabs[0].take_load_request(), Some("https://docs.rs"));
+        win.navigate("https://example.org/start".into());
+        // A queued observation cannot replace an explicit request awaiting paint.
+        assert!(!win.complete_navigation(id, "https://docs.rs/".into(), None));
+        assert_eq!(
+            win.tabs[0].take_load_request(),
+            Some("https://example.org/start")
+        );
+        assert_eq!(win.tabs[0].take_load_request(), None);
+
+        let redirected = "https://example.org/home";
+        let linked = "https://example.org/link#part";
+        for (url, title) in [
+            (redirected, "Home"),
+            (linked, "Article"),
+            (redirected, "Home"),
+        ] {
+            assert!(win.complete_navigation(id, url.into(), Some(title.into())));
+            assert_eq!(win.active_url(), url);
+            assert_eq!(win.tabs[0].title, title);
+            assert_eq!(win.history[0], url);
+            assert_eq!(win.tabs[0].take_load_request(), None);
+        }
+        assert_eq!(win.copy_url().text().as_deref(), Some(redirected));
+        win.toggle_bookmark();
+        assert!(win.bookmarks.iter().any(|url| url == redirected));
+
+        assert!(win.complete_navigation(id, linked.into(), None));
+        assert!(!win.is_bookmarked());
+        assert!(!win.copied_toast);
+        assert_eq!(win.tabs[0].title, "example.org");
+        let visits = win.history.len();
+        assert!(win.complete_navigation(id, linked.into(), Some("Article".into())));
+        assert!(!win.complete_navigation(id, linked.into(), Some("Article".into())));
+        assert_eq!(win.history.len(), visits);
+        assert_eq!(win.tabs[0].take_load_request(), None);
+    }
+
+    #[test]
+    fn late_completion_follows_its_tab_across_index_changes_and_ignores_closed_tabs() {
+        let mut win = StandaloneBrowserWindow::new(None);
+        win.switch_tab(1);
+        let id = win.tabs[1].id;
+        assert_eq!(win.tabs[1].take_load_request(), Some("https://github.com"));
+        win.new_tab(Some(win.active_url())); // Same URL, different native page.
+        win.close_tab(0);
+        win.command_bar_shortcut();
+        win.append_input("keep typing");
+        assert!(win.complete_navigation(
+            id,
+            "https://github.com/rust-lang".into(),
+            Some("Rust".into())
+        ));
+        assert_eq!(win.tabs[0].title, "Rust");
+        assert_eq!(win.active_url(), "https://github.com");
+        assert!(win.command_bar_open);
+        assert_eq!(win.command_query, "keep typing");
+        win.switch_tab(0);
+        assert_eq!(win.active_url(), "https://github.com/rust-lang");
+        assert_eq!(win.tabs[0].take_load_request(), None);
+        win.close_tab(0);
+        assert!(!win.complete_navigation(id, "https://late.example".into(), None));
+        assert_eq!(win.active_url(), "https://www.rust-lang.org");
+    }
+
+    #[test]
+    fn resetting_the_last_tab_discards_its_page_and_input() {
+        let mut win = StandaloneBrowserWindow::new(Some("https://example.org".into()));
+        win.close_tab(2);
+        win.close_tab(1);
+        let id = win.tabs[0].id;
+        win.toggle_url_editing();
+        win.close_tab(0);
+        assert_eq!(win.tabs.len(), 1);
+        assert!(!win.editing_url && win.tabs[0].is_active);
+        assert_eq!(win.tabs[0].take_load_request(), Some("https://docs.rs"));
+        assert!(!win.complete_navigation(id, "https://example.org/late".into(), None));
+        assert_eq!(win.active_url(), "https://docs.rs");
     }
 
     #[test]

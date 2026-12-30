@@ -76,6 +76,8 @@ dependencies = [
  "crepuscularity-gpui",
  "crepuscularity-web",
  "fuzzy-matcher",
+ "objc2 0.6.4",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "smithay",
