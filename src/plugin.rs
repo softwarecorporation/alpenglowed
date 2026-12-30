@@ -148,6 +148,18 @@ pub fn shell_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
 }
 
+pub(crate) const URL_OPENER: &str = if cfg!(target_os = "macos") {
+    "/usr/bin/open"
+} else {
+    "xdg-open"
+};
+
+fn open_url_action(url: &str) -> PluginAction {
+    PluginAction::Shell {
+        command: format!("{URL_OPENER} {}", shell_single_quote(url)),
+    }
+}
+
 #[cfg_attr(not(feature = "full"), allow(dead_code))]
 pub fn urlencode_str(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 3);
@@ -237,9 +249,7 @@ impl Plugin for WebSearchPlugin {
             title: format!("Search web for \"{search}\""),
             subtitle: "duckduckgo".to_string(),
             score: i64::MAX,
-            action: PluginAction::Shell {
-                command: format!("xdg-open {}", shell_single_quote(&url)),
-            },
+            action: open_url_action(&url),
         }]
     }
 }
@@ -632,7 +642,7 @@ impl Plugin for ShellPlugin {
 }
 
 pub fn evaluate_calculator(query: &str) -> Option<String> {
-    calc(query, eval_bc).map(format_calc_number)
+    calc(query, eval_bc)
 }
 
 struct CalculatorPlugin;
@@ -1971,9 +1981,7 @@ impl Plugin for QuicklinksPlugin {
                         title: (*title).to_string(),
                         subtitle: (*url).to_string(),
                         score,
-                        action: PluginAction::Shell {
-                            command: format!("xdg-open {}", shell_single_quote(url)),
-                        },
+                        action: open_url_action(url),
                     })
             })
             .collect()
@@ -2586,9 +2594,7 @@ enum CalcError {
     Limit,
 }
 
-type CalcResult = Result<f64, CalcError>;
-
-fn calc(expr: &str, fallback: impl FnOnce(&str) -> Option<f64>) -> Option<f64> {
+fn calc(expr: &str, fallback: impl FnOnce(&str) -> Option<f64>) -> Option<String> {
     // Keep the entire request (including the newline) smaller than a single pipe buffer.
     if expr.len() > 256 || !is_math(expr) {
         return None;
@@ -2596,7 +2602,9 @@ fn calc(expr: &str, fallback: impl FnOnce(&str) -> Option<f64>) -> Option<f64> {
     let expr = expr.trim();
     match eval_math_expr(expr) {
         Ok(value) => Some(value),
-        Err(CalcError::Unsupported) => fallback(expr).filter(|value| value.is_finite()),
+        Err(CalcError::Unsupported) => fallback(expr)
+            .filter(|value| value.is_finite())
+            .map(format_calc_number),
         Err(CalcError::Limit) => None,
     }
 }
@@ -2644,15 +2652,109 @@ fn calculator_output(mut command: Command, expr: &str, timeout: Duration) -> Opt
     None
 }
 
-fn eval_math_expr(expr: &str) -> CalcResult {
-    fn finite(value: f64) -> CalcResult {
-        value.is_finite().then_some(value).ok_or(CalcError::Limit)
+fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
+    type CalcResult = Result<Number, CalcError>;
+
+    // Preserve decimal literals through intermediate operations without starting bc
+    // on every edit. A sum that outgrows the checked fraction needs the whole input.
+    #[derive(Clone, Copy)]
+    enum Number {
+        Fraction(i128, i128),
+        Float(f64),
+    }
+    impl Number {
+        fn literal(text: &str) -> Option<Self> {
+            let Some((_, tail)) = text.split_once('.') else {
+                return Some(Self::Fraction(text.parse().ok()?, 1));
+            };
+            let units = text.replace('.', "").parse().ok()?;
+            let scale = 10_i128.checked_pow(tail.len() as u32)?;
+            Some(Self::Fraction(units, scale))
+        }
+
+        fn value(self) -> f64 {
+            match self {
+                Self::Fraction(n, d) => n as f64 / d as f64,
+                Self::Float(value) => value,
+            }
+        }
+
+        fn formatted(self) -> String {
+            // Don't round a large total back through f64 if it fits the six-place display.
+            if let Self::Fraction(n, d) = self {
+                let negative = n != 0 && (n < 0) != (d < 0);
+                let sign = if negative { "-" } else { "" };
+                let (n, d) = (n.unsigned_abs(), d.unsigned_abs());
+                let scaled = (n % d).checked_mul(1_000_000);
+                if let Some(part) = scaled.filter(|part| part.is_multiple_of(d)) {
+                    let text = format!("{sign}{}.{:06}", n / d, part / d);
+                    return text.trim_end_matches('0').trim_end_matches('.').to_string();
+                }
+            }
+            format_calc_number(self.value())
+        }
+
+        fn finite(value: f64) -> CalcResult {
+            value
+                .is_finite()
+                .then_some(Self::Float(value))
+                .ok_or(CalcError::Limit)
+        }
+
+        fn checked(self, op: u8, rhs: Self) -> Option<Self> {
+            let (Self::Fraction(a, b), Self::Fraction(c, d)) = (self, rhs) else {
+                return None;
+            };
+            let (n, divisor) = match op {
+                b'+' | b'-' | b'%' => {
+                    // Use the least common denominator so repeated sums don't inflate it.
+                    let (mut x, mut y) = (b.unsigned_abs(), d.unsigned_abs());
+                    while y != 0 {
+                        (x, y) = (y, x % y);
+                    }
+                    let gcd = i128::try_from(x).ok()?;
+                    let left = a.checked_mul(d / gcd)?;
+                    let right = c.checked_mul(b / gcd)?;
+                    let n = match op {
+                        b'+' => left.checked_add(right)?,
+                        b'-' => left.checked_sub(right)?,
+                        _ => left.checked_rem(right)?,
+                    };
+                    (n, b.checked_mul(d / gcd)?)
+                }
+                b'*' => (a.checked_mul(c)?, b.checked_mul(d)?),
+                b'/' if c != 0 => (a.checked_mul(d)?, b.checked_mul(c)?),
+                b'^' if d == 1 => {
+                    let exponent = u32::try_from(c).ok()?;
+                    (a.checked_pow(exponent)?, b.checked_pow(exponent)?)
+                }
+                _ => return None,
+            };
+            Some(Self::Fraction(n, divisor))
+        }
+
+        fn binary(self, op: u8, rhs: Self) -> CalcResult {
+            if let Some(exact) = self.checked(op, rhs) {
+                return Ok(exact);
+            }
+            let (a, b) = (self.value(), rhs.value());
+            Self::finite(match op {
+                b'+' => a + b,
+                b'-' => a - b,
+                b'*' => a * b,
+                b'/' if b != 0.0 => a / b,
+                b'%' if b != 0.0 => a % b,
+                b'^' => a.powf(b),
+                _ => return Err(CalcError::Unsupported),
+            })
+        }
     }
 
     struct Parser<'a> {
         bytes: &'a [u8],
         pos: usize,
         depth: usize,
+        needs_bc: bool,
     }
     impl<'a> Parser<'a> {
         // Parentheses, unary signs and right-associative powers share one stack budget.
@@ -2678,18 +2780,16 @@ fn eval_math_expr(expr: &str) -> CalcResult {
                     break;
                 }
                 match self.bytes[self.pos] {
-                    b'+' => {
+                    op @ (b'+' | b'-') => {
                         self.pos += 1;
-                        lhs += self.parse_term()?;
-                    }
-                    b'-' => {
-                        self.pos += 1;
-                        lhs -= self.parse_term()?;
+                        lhs = lhs.binary(op, self.parse_term()?)?;
+                        // Finish checking nesting and overflow before allowing the fallback.
+                        self.needs_bc |= matches!(lhs, Number::Float(_));
                     }
                     _ => break,
                 }
             }
-            finite(lhs)
+            Ok(lhs)
         }
         fn parse_term(&mut self) -> CalcResult {
             let mut lhs = self.parse_power()?;
@@ -2699,30 +2799,14 @@ fn eval_math_expr(expr: &str) -> CalcResult {
                     break;
                 }
                 match self.bytes[self.pos] {
-                    b'*' => {
+                    op @ (b'*' | b'/' | b'%') => {
                         self.pos += 1;
-                        lhs *= self.parse_power()?;
-                    }
-                    b'/' => {
-                        self.pos += 1;
-                        let rhs = self.parse_power()?;
-                        if rhs == 0.0 {
-                            return Err(CalcError::Unsupported);
-                        }
-                        lhs /= rhs;
-                    }
-                    b'%' => {
-                        self.pos += 1;
-                        let rhs = self.parse_power()?;
-                        if rhs == 0.0 {
-                            return Err(CalcError::Unsupported);
-                        }
-                        lhs %= rhs;
+                        lhs = lhs.binary(op, self.parse_power()?)?;
                     }
                     _ => break,
                 }
             }
-            finite(lhs)
+            Ok(lhs)
         }
         fn parse_power(&mut self) -> CalcResult {
             let base = self.parse_unary()?;
@@ -2730,7 +2814,7 @@ fn eval_math_expr(expr: &str) -> CalcResult {
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' {
                 self.pos += 1;
                 let exp = self.nested(Self::parse_power)?;
-                finite(base.powf(exp))
+                base.binary(b'^', exp)
             } else {
                 Ok(base)
             }
@@ -2747,7 +2831,7 @@ fn eval_math_expr(expr: &str) -> CalcResult {
                 }
                 b'-' => {
                     self.pos += 1;
-                    Ok(-self.nested(Self::parse_unary)?)
+                    Number::Fraction(-1, 1).binary(b'*', self.nested(Self::parse_unary)?)
                 }
                 _ => self.parse_primary(),
             }
@@ -2783,22 +2867,24 @@ fn eval_math_expr(expr: &str) -> CalcResult {
             if self.pos == start {
                 return Err(CalcError::Unsupported);
             }
-            let value = std::str::from_utf8(&self.bytes[start..self.pos])
-                .map_err(|_| CalcError::Unsupported)?
-                .parse::<f64>()
+            let text = std::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| CalcError::Unsupported)?;
-            finite(value)
+            if let Some(exact) = Number::literal(text) {
+                return Ok(exact);
+            }
+            Number::finite(text.parse().map_err(|_| CalcError::Unsupported)?)
         }
     }
     let mut parser = Parser {
         bytes: expr.as_bytes(),
         pos: 0,
         depth: 0,
+        needs_bc: false,
     };
     let value = parser.parse_expr()?;
     parser.skip_ws();
-    (parser.pos == parser.bytes.len())
-        .then_some(value)
+    (parser.pos == parser.bytes.len() && !parser.needs_bc)
+        .then(|| value.formatted())
         .ok_or(CalcError::Unsupported)
 }
 
@@ -2918,9 +3004,7 @@ impl BrowserTab {
     fn activate(&mut self) -> PluginAction {
         self.title = domain_from_url(&self.url).to_string();
         self.state = BrowserTabState::Active;
-        PluginAction::Shell {
-            command: format!("xdg-open {}", shell_single_quote(&self.url)),
-        }
+        open_url_action(&self.url)
     }
 }
 
@@ -3305,9 +3389,7 @@ impl Plugin for BrowserPlugin {
                 title: format!("Open {url} in Browser"),
                 subtitle: "rover browser transport".to_string(),
                 score: i64::MAX - 3,
-                action: PluginAction::Shell {
-                    command: format!("xdg-open {}", shell_single_quote(&url)),
-                },
+                action: open_url_action(&url),
             }],
             BrowserCommand::Search { engine_name, query } => {
                 let url = browser_search_url(&engine_name, &query);
@@ -3316,9 +3398,7 @@ impl Plugin for BrowserPlugin {
                     title: format!("Search {engine_name} for \"{query}\""),
                     subtitle: url.clone(),
                     score: i64::MAX - 3,
-                    action: PluginAction::Shell {
-                        command: format!("xdg-open {}", shell_single_quote(&url)),
-                    },
+                    action: open_url_action(&url),
                 }]
             }
             _ => Vec::new(),
@@ -3530,6 +3610,45 @@ mod tests {
     }
 
     #[test]
+    fn calculator_preserves_cancellation_in_the_display_and_copy_action() {
+        let matcher = SkimMatcherV2::default();
+        for (expr, expected) in [
+            ("0.1+0.2-0.3", "0"),
+            ("10000000000000000+1-10000000000000000", "1"),
+            ("10000000000000000+1", "10000000000000001"),
+            ("10000000000000000-0.1", "9999999999999999.9"),
+            ("(0.1+0.2)*10-3", "0"),
+            ("2^60 + 1 - 2^60", "1"),
+            ("0.1 - 0.10000000000000001", "-1e-17"),
+            ("1/10000000", "1e-7"),
+            ("1/10000000 + 0.1 - 0.1", "1e-7"),
+        ] {
+            let rows = CalculatorPlugin.query(expr, &matcher);
+            assert_eq!(rows.len(), 1, "{expr}");
+            assert_eq!(rows[0].title, format!("= {expected}"), "{expr}");
+            assert_eq!(
+                rows[0].action,
+                PluginAction::Copy {
+                    text: expected.into()
+                },
+                "{expr}"
+            );
+        }
+    }
+
+    #[test]
+    fn calculator_sends_the_whole_sum_to_bc_when_native_precision_runs_out() {
+        let large = i128::MAX;
+        let expr = format!("{large}+1-{large}");
+        let result = calc(&expr, |input| {
+            assert_eq!(input, expr.as_str());
+            Some(1.0)
+        });
+        assert_eq!(result.as_deref(), Some("1"));
+        assert_eq!(calc(&expr, |_| None), None);
+    }
+
+    #[test]
     fn calculator_limits_and_overflow_never_start_the_fallback() {
         for input in [
             format!("{}1{}", "(".repeat(48), ")".repeat(48)),
@@ -3540,6 +3659,7 @@ mod tests {
             format!("{}1", "1+".repeat(4096)),
             "9^9^9".to_string(),
             "1 / (9^9^9)".to_string(),
+            format!("{} + 1 + 9^9^9", i128::MAX),
         ] {
             assert_eq!(
                 calc(&input, |_| panic!("unsafe expression reached bc")),
@@ -3550,12 +3670,10 @@ mod tests {
 
     #[test]
     fn calculator_only_falls_back_for_unsupported_expressions() {
-        assert_eq!(
-            calc("2 ^ 3 ^ 2", |_| panic!("unexpected fallback")),
-            Some(512.0)
-        );
+        let power = calc("2 ^ 3 ^ 2", |_| panic!("unexpected fallback"));
+        assert_eq!(power.as_deref(), Some("512"));
         // bc accepts block comments, the native parser does not.
-        assert_eq!(calc("1/**/+2", |_| Some(3.0)), Some(3.0));
+        assert_eq!(calc("1/**/+2", |_| Some(3.0)).as_deref(), Some("3"));
         assert_eq!(calc("1/**/+2", |_| Some(f64::INFINITY)), None);
     }
 
@@ -3647,7 +3765,17 @@ mod tests {
     fn quicklinks_snippets_dictionary_and_notes_plugins_respond() {
         let matcher = SkimMatcherV2::default();
         let ql = QuicklinksPlugin.query("ql github", &matcher);
-        assert!(!ql.is_empty());
+        let expected = if cfg!(target_os = "macos") {
+            "/usr/bin/open 'https://github.com'"
+        } else {
+            "xdg-open 'https://github.com'"
+        };
+        assert_eq!(
+            ql[0].action,
+            PluginAction::Shell {
+                command: expected.into()
+            }
+        );
 
         let snip = SnippetsPlugin.query(";shrug", &matcher);
         assert_eq!(snip.len(), 1);
@@ -3704,6 +3832,18 @@ mod tests {
     fn shell_single_quote_escapes_embedded_quotes() {
         assert_eq!(shell_single_quote("hello"), "'hello'");
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
+    }
+
+    #[test]
+    fn browser_opens_the_entire_url_as_one_quoted_argument() {
+        let matcher = SkimMatcherV2::default();
+        let results = BrowserPlugin.query("open https://example.org/O'Reilly?a=1&b=2", &matcher);
+        assert_eq!(
+            results[0].action,
+            PluginAction::Shell {
+                command: format!(r"{URL_OPENER} 'https://example.org/O'\''Reilly?a=1&b=2'")
+            }
+        );
     }
 
     #[test]
@@ -3768,7 +3908,7 @@ mod tests {
             assert_eq!(
                 results[0].action,
                 PluginAction::Shell {
-                    command: format!("xdg-open '{base}rust%20%26%20C%2B%2B'"),
+                    command: format!("{URL_OPENER} '{base}rust%20%26%20C%2B%2B'"),
                 }
             );
             assert!(!results.iter().any(|r| r.plugin_id == "shell"));
@@ -4068,7 +4208,7 @@ mod tests {
             assert_eq!(
                 browser.execute(command),
                 Some(PluginAction::Shell {
-                    command: format!("xdg-open '{url}'")
+                    command: format!("{URL_OPENER} '{url}'")
                 })
             );
             assert_eq!(browser.active_url(), url);

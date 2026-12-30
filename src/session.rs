@@ -12,7 +12,6 @@ use std::time::Duration;
 pub enum SessionRequest {
     SetWindowMode { mode: WindowMode },
     CycleWindowMode,
-    FocusWindow { id: usize },
     Layout { action: LayoutAction },
     DesktopAction { action: DesktopAction },
 }

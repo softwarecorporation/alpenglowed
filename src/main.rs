@@ -153,7 +153,6 @@ pub struct RowOffsets {
     pub has_calc: bool,
     pub has_win: bool,
     pub has_help: bool,
-    pub command_offset: usize,
 }
 
 fn is_quicklink(command: &plugin::BrowserCommand) -> bool {
@@ -178,12 +177,7 @@ impl RowOffsets {
         if has_terminal {
             return Self {
                 has_terminal: true,
-                has_macro: false,
-                has_url: false,
-                has_calc: false,
-                has_win: false,
-                has_help: false,
-                command_offset: 1,
+                ..Self::default()
             };
         }
         let has_macro = plugin::resolve_text_macro(trimmed).is_some();
@@ -204,11 +198,6 @@ impl RowOffsets {
                 || lower.contains("tile")
                 || lower.contains("float"));
         let has_help = plugin::help_answer_for(trimmed).is_some();
-        let command_offset = usize::from(has_macro)
-            + usize::from(has_url)
-            + usize::from(has_calc)
-            + usize::from(has_win)
-            + usize::from(has_help);
         Self {
             has_terminal: false,
             has_macro,
@@ -216,7 +205,6 @@ impl RowOffsets {
             has_calc,
             has_win,
             has_help,
-            command_offset,
         }
     }
 }
@@ -292,7 +280,6 @@ impl QueryHistory {
 pub struct ItemAction {
     pub id: &'static str,
     pub label: &'static str,
-    pub shortcut: &'static str,
     pub keycaps: Vec<&'static str>,
 }
 
@@ -323,7 +310,10 @@ impl RoverBadge {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoverPillAction {
-    Plugin(PluginAction),
+    Plugin {
+        action: PluginAction,
+        result_index: Option<usize>,
+    },
     Copy(String),
     EnterSubmenu(ViewMode),
     Browser(plugin::BrowserCommand),
@@ -345,6 +335,19 @@ pub struct RoverPill {
 }
 
 impl RoverPill {
+    fn result_index(&self) -> Option<usize> {
+        match self.action {
+            RoverPillAction::Plugin { result_index, .. } => result_index,
+            _ => None,
+        }
+    }
+
+    fn selected_result(pills: &[Self], runner: &Runner) -> Option<usize> {
+        pills
+            .iter()
+            .position(|pill| pill.result_index() == Some(runner.selected))
+    }
+
     fn snippet(title: String, bang: &str, expanded: String) -> Self {
         Self {
             badge: RoverBadge::Command,
@@ -399,7 +402,10 @@ impl RoverPill {
             "Calculator" => "Copy Answer",
             _ if matches!(
                 self.action,
-                RoverPillAction::Plugin(PluginAction::Copy { .. })
+                RoverPillAction::Plugin {
+                    action: PluginAction::Copy { .. },
+                    ..
+                }
             ) =>
             {
                 "Copy"
@@ -444,7 +450,7 @@ fn classify_plugin_row(
                 "⊞",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Super", "Space"],
+                Vec::new(),
             ),
             layout::LayoutAction::EnterRoomFocus
             | layout::LayoutAction::EnterRoomStack
@@ -487,7 +493,7 @@ fn classify_plugin_row(
                 "◧",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "←"],
+                vec!["Super", "Alt", "←"],
             ),
             layout::LayoutAction::SnapRightHalf => (
                 "Favorites",
@@ -495,7 +501,7 @@ fn classify_plugin_row(
                 "◨",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "→"],
+                vec!["Super", "Alt", "→"],
             ),
             layout::LayoutAction::SnapTopHalf => (
                 "Commands",
@@ -503,7 +509,7 @@ fn classify_plugin_row(
                 "⬒",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "↑"],
+                Vec::new(),
             ),
             layout::LayoutAction::SnapBottomHalf => (
                 "Commands",
@@ -511,7 +517,7 @@ fn classify_plugin_row(
                 "⬓",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "↓"],
+                Vec::new(),
             ),
             layout::LayoutAction::Maximize => (
                 "Favorites",
@@ -519,7 +525,7 @@ fn classify_plugin_row(
                 "⤢",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "↵"],
+                vec!["Super", "↑"],
             ),
             layout::LayoutAction::AlmostMaximize => (
                 "Commands",
@@ -543,7 +549,7 @@ fn classify_plugin_row(
                 "↺",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "⌫"],
+                vec!["Super", "↓"],
             ),
             layout::LayoutAction::CenterFocused => (
                 "Commands",
@@ -551,7 +557,7 @@ fn classify_plugin_row(
                 "⌖",
                 TC_ICON_SURFACE,
                 false,
-                vec!["Ctrl", "Alt", "C"],
+                vec!["Super", "Alt", "C"],
             ),
             _ => (
                 "Commands",
@@ -930,13 +936,18 @@ impl DesktopModel {
 
     fn refresh_runner(&mut self) {
         let query = self.query.trim();
-        self.runner.query = match self.view_mode {
+        let runner_query = match self.view_mode {
             ViewMode::ClipboardHistory if query.is_empty() => "clipboard".to_string(),
             ViewMode::ClipboardHistory => format!("clipboard {query}"),
             ViewMode::FileSearch if !query.starts_with('/') => format!("/{query}"),
             ViewMode::Terminal | ViewMode::Browser => String::new(),
             _ => self.query.clone(),
         };
+        if self.runner.query != runner_query {
+            self.selected_pill = 0;
+            self.runner.selected = 0;
+            self.runner.query = runner_query;
+        }
         let windows = self.focus_targets();
         self.runner.update_with_windows(&windows);
         self.rebuild_pills();
@@ -946,86 +957,57 @@ impl DesktopModel {
         let trimmed = self.query.trim();
         self.offsets = RowOffsets::compute(trimmed, self.view_mode, self.role.extras());
         let mut pills = Vec::new();
-        let is_filtering = !trimmed.is_empty();
 
-        if matches!(self.view_mode, ViewMode::WindowControls) && trimmed.is_empty() {
-            let win_rows: &[(&str, &str, &str, Vec<&str>, layout::LayoutAction)] = &[
-                (
-                    "Left Half",
-                    "Favorites",
-                    "◧",
-                    vec!["Ctrl", "Alt", "←"],
-                    layout::LayoutAction::SnapLeftHalf,
-                ),
-                (
-                    "Right Half",
-                    "Favorites",
-                    "◨",
-                    vec!["Ctrl", "Alt", "→"],
-                    layout::LayoutAction::SnapRightHalf,
-                ),
-                (
-                    "Maximize",
-                    "Favorites",
-                    "⤢",
-                    vec!["Ctrl", "Alt", "↵"],
-                    layout::LayoutAction::Maximize,
-                ),
-                (
-                    "Center",
-                    "Window Management",
-                    "⌖",
-                    vec!["Ctrl", "Alt", "C"],
-                    layout::LayoutAction::CenterFocused,
-                ),
-                (
-                    "Restore Window",
-                    "Window Management",
-                    "↺",
-                    vec!["Ctrl", "Alt", "⌫"],
-                    layout::LayoutAction::Restore,
-                ),
-                (
-                    "Switch Room",
-                    "Window Management",
-                    "⊞",
-                    vec!["Super", "Space"],
-                    layout::LayoutAction::CycleRoomLayout,
-                ),
-                (
-                    "Cycle Column Width",
-                    "Window Management",
-                    "↔",
-                    vec!["Super", "R"],
-                    layout::LayoutAction::CycleColumnWidth,
-                ),
-                (
-                    "Focus Left Column",
-                    "Window Management",
-                    "←",
-                    vec!["Super", "H"],
-                    layout::LayoutAction::FocusColumnLeft,
-                ),
-            ];
-            for (title, sec, glyph, keys, act) in win_rows {
+        if trimmed.is_empty() && matches!(self.view_mode, ViewMode::Main | ViewMode::WindowControls)
+        {
+            use layout::LayoutAction;
+            let controls = self.view_mode == ViewMode::WindowControls;
+            let mut add = |title: &str, section, action| {
+                let action = PluginAction::Layout { action };
+                let (_, kind_label, icon_glyph, icon_bg, running, keycaps) =
+                    classify_plugin_row(title, &action, self.mode);
                 pills.push(RoverPill {
                     badge: RoverBadge::Command,
-                    title: (*title).to_string(),
+                    title: title.to_string(),
                     subtitle: String::new(),
-                    section: sec,
-                    kind_label: "Window",
-                    icon_glyph: glyph,
-                    icon_bg: TC_ICON_SURFACE,
-                    running: false,
-                    keycaps: keys.clone(),
-                    action: RoverPillAction::Plugin(PluginAction::Layout {
-                        action: act.clone(),
-                    }),
+                    section,
+                    kind_label,
+                    icon_glyph,
+                    icon_bg,
+                    running,
+                    keycaps,
+                    action: RoverPillAction::Plugin {
+                        action,
+                        result_index: None,
+                    },
                 });
+            };
+            add("Left Half", "Favorites", LayoutAction::SnapLeftHalf);
+            add("Right Half", "Favorites", LayoutAction::SnapRightHalf);
+            add("Maximize", "Favorites", LayoutAction::Maximize);
+            if controls {
+                add("Center", "Window Management", LayoutAction::CenterFocused);
+                add("Restore Window", "Window Management", LayoutAction::Restore);
+                add(
+                    "Switch Room",
+                    "Window Management",
+                    LayoutAction::CycleRoomLayout,
+                );
+                add(
+                    "Cycle Column Width",
+                    "Window Management",
+                    LayoutAction::CycleColumnWidth,
+                );
+                add(
+                    "Focus Left Column",
+                    "Window Management",
+                    LayoutAction::FocusColumnLeft,
+                );
+                self.pills = pills;
+                self.selected_pill = 0;
+                return;
             }
-            self.pills = pills;
-            self.selected_pill = 0;
-            return;
+            add("Switch Room", "Favorites", LayoutAction::CycleRoomLayout);
         }
 
         if self.view_mode == ViewMode::Browser {
@@ -1257,7 +1239,7 @@ impl DesktopModel {
                 icon_glyph: "⊞",
                 icon_bg: TC_ICON_SURFACE,
                 running: false,
-                keycaps: vec!["Super", "W"],
+                keycaps: Vec::new(),
                 action: RoverPillAction::EnterSubmenu(ViewMode::WindowControls),
             });
         }
@@ -1274,68 +1256,15 @@ impl DesktopModel {
                     icon_bg: TC_ICON_SURFACE,
                     running: false,
                     keycaps: Vec::new(),
-                    action: RoverPillAction::Plugin(PluginAction::None),
+                    action: RoverPillAction::Plugin {
+                        action: PluginAction::None,
+                        result_index: None,
+                    },
                 });
             }
         }
 
         if matches!(self.view_mode, ViewMode::Main) && trimmed.is_empty() {
-            pills.push(RoverPill {
-                badge: RoverBadge::Command,
-                title: "Left Half".to_string(),
-                subtitle: String::new(),
-                section: "Favorites",
-                kind_label: "Window",
-                icon_glyph: "◧",
-                icon_bg: TC_ICON_SURFACE,
-                running: false,
-                keycaps: vec!["Ctrl", "Alt", "←"],
-                action: RoverPillAction::Plugin(PluginAction::Layout {
-                    action: layout::LayoutAction::SnapLeftHalf,
-                }),
-            });
-            pills.push(RoverPill {
-                badge: RoverBadge::Command,
-                title: "Right Half".to_string(),
-                subtitle: String::new(),
-                section: "Favorites",
-                kind_label: "Window",
-                icon_glyph: "◨",
-                icon_bg: TC_ICON_SURFACE,
-                running: false,
-                keycaps: vec!["Ctrl", "Alt", "→"],
-                action: RoverPillAction::Plugin(PluginAction::Layout {
-                    action: layout::LayoutAction::SnapRightHalf,
-                }),
-            });
-            pills.push(RoverPill {
-                badge: RoverBadge::Command,
-                title: "Maximize".to_string(),
-                subtitle: String::new(),
-                section: "Favorites",
-                kind_label: "Window",
-                icon_glyph: "⤢",
-                icon_bg: TC_ICON_SURFACE,
-                running: false,
-                keycaps: vec!["Ctrl", "Alt", "↵"],
-                action: RoverPillAction::Plugin(PluginAction::Layout {
-                    action: layout::LayoutAction::Maximize,
-                }),
-            });
-            pills.push(RoverPill {
-                badge: RoverBadge::Command,
-                title: "Switch Room".to_string(),
-                subtitle: String::new(),
-                section: "Favorites",
-                kind_label: "Window",
-                icon_glyph: "⊞",
-                icon_bg: TC_ICON_SURFACE,
-                running: false,
-                keycaps: vec!["Super", "Space"],
-                action: RoverPillAction::Plugin(PluginAction::Layout {
-                    action: layout::LayoutAction::CycleRoomLayout,
-                }),
-            });
             pills.push(RoverPill {
                 badge: RoverBadge::Submenu,
                 title: "Clipboard History".to_string(),
@@ -1345,7 +1274,7 @@ impl DesktopModel {
                 icon_glyph: "📋",
                 icon_bg: TC_ICON_SURFACE,
                 running: false,
-                keycaps: vec!["Super", "V"],
+                keycaps: Vec::new(),
                 action: RoverPillAction::EnterSubmenu(ViewMode::ClipboardHistory),
             });
             if self.role.extras() {
@@ -1358,7 +1287,7 @@ impl DesktopModel {
                     icon_glyph: "🔗",
                     icon_bg: TC_ICON_SURFACE,
                     running: false,
-                    keycaps: vec!["Super", "B"],
+                    keycaps: Vec::new(),
                     action: RoverPillAction::EnterSubmenu(ViewMode::Browser),
                 });
             }
@@ -1371,7 +1300,7 @@ impl DesktopModel {
                 icon_glyph: ">_",
                 icon_bg: 0x1f2937,
                 running: true,
-                keycaps: vec!["Super", "J"],
+                keycaps: vec!["Super", "Alt", "T"],
                 action: RoverPillAction::EnterSubmenu(ViewMode::Terminal),
             });
             pills.push(RoverPill {
@@ -1383,7 +1312,7 @@ impl DesktopModel {
                 icon_glyph: "📁",
                 icon_bg: TC_ICON_SURFACE,
                 running: false,
-                keycaps: vec!["Super", "F"],
+                keycaps: Vec::new(),
                 action: RoverPillAction::EnterSubmenu(ViewMode::FileSearch),
             });
             self.pills = pills;
@@ -1391,9 +1320,17 @@ impl DesktopModel {
             return;
         }
 
-        for result in self.runner.results.iter().take(8) {
+        Self::append_results(&mut pills, &self.runner, self.mode, trimmed);
+        self.pills = pills;
+        self.select_pill(self.selected_pill);
+    }
+
+    fn append_results(pills: &mut Vec<RoverPill>, runner: &Runner, mode: WindowMode, query: &str) {
+        let requested_mode = WindowMode::from_label(query);
+        let mut exact = 0;
+        for (index, result) in runner.results.iter().enumerate() {
             let (sec, kind_label, icon_glyph, icon_bg, running, keycaps) =
-                classify_plugin_row(&result.title, &result.action, self.mode);
+                classify_plugin_row(&result.title, &result.action, mode);
             let clean_title = clean_display_title(&result.title);
             let show_sub = if result.plugin_id == "snippets"
                 || result.plugin_id == "quicklinks"
@@ -1403,11 +1340,11 @@ impl DesktopModel {
             } else {
                 String::new()
             };
-            pills.push(RoverPill {
+            let pill = RoverPill {
                 badge: RoverBadge::Command,
                 title: clean_title,
                 subtitle: show_sub,
-                section: if is_filtering { "Results" } else { sec },
+                section: if query.is_empty() { sec } else { "Results" },
                 kind_label: if result.plugin_id == "dictionary" {
                     "Dictionary"
                 } else if kind_label == "Window Management" || kind_label == "Room" {
@@ -1419,14 +1356,31 @@ impl DesktopModel {
                 icon_bg,
                 running,
                 keycaps,
-                action: RoverPillAction::Plugin(result.action.clone()),
-            });
+                action: RoverPillAction::Plugin {
+                    action: result.action.clone(),
+                    result_index: Some(index),
+                },
+            };
+            if result.title.eq_ignore_ascii_case(query)
+                || matches!(result.action, PluginAction::SetWindowMode { mode } if Some(mode) == requested_mode)
+            {
+                pills.insert(exact, pill);
+                exact += 1;
+            } else {
+                pills.push(pill);
+            }
         }
+    }
 
-        if self.selected_pill >= pills.len() {
-            self.selected_pill = 0;
+    fn select_pill(&mut self, index: usize) {
+        self.selected_pill = if index < self.pills.len() { index } else { 0 };
+        if let Some(index) = self
+            .pills
+            .get(self.selected_pill)
+            .and_then(RoverPill::result_index)
+        {
+            self.runner.select(index);
         }
-        self.pills = pills;
     }
 
     fn live_hint(&self) -> String {
@@ -1454,26 +1408,22 @@ impl DesktopModel {
                 ItemAction {
                     id: "open-windows",
                     label: "Window Management",
-                    shortcut: "Super+W",
-                    keycaps: vec!["Super", "W"],
+                    keycaps: Vec::new(),
                 },
                 ItemAction {
                     id: "room-cycle",
                     label: "Switch Room",
-                    shortcut: "Super+Space",
-                    keycaps: vec!["Super", "Space"],
+                    keycaps: Vec::new(),
                 },
                 ItemAction {
                     id: "open-browser",
                     label: "Search Quicklinks",
-                    shortcut: "Super+B",
-                    keycaps: vec!["Super", "B"],
+                    keycaps: Vec::new(),
                 },
                 ItemAction {
                     id: "open-terminal",
                     label: "Open Terminal",
-                    shortcut: "Super+J",
-                    keycaps: vec!["Super", "J"],
+                    keycaps: vec!["Super", "Alt", "T"],
                 },
             ];
         }
@@ -1482,32 +1432,27 @@ impl DesktopModel {
             ItemAction {
                 id: "execute",
                 label: "Open",
-                shortcut: "↵",
                 keycaps: vec!["↵"],
             },
             ItemAction {
                 id: "room-cycle",
                 label: "Switch Room",
-                shortcut: "Super+Space",
-                keycaps: vec!["Super", "Space"],
+                keycaps: Vec::new(),
             },
             ItemAction {
                 id: "niri-cycle-width",
                 label: "Cycle Column Width",
-                shortcut: "Super+R",
                 keycaps: vec!["Super", "R"],
             },
             ItemAction {
                 id: "toggle-float",
                 label: "Toggle Floating",
-                shortcut: "Super+V",
                 keycaps: vec!["Super", "V"],
             },
             ItemAction {
                 id: "open-terminal",
                 label: "Open Terminal",
-                shortcut: "Super+J",
-                keycaps: vec!["Super", "J"],
+                keycaps: vec!["Super", "Alt", "T"],
             },
         ]
     }
@@ -1630,19 +1575,27 @@ impl DesktopModel {
                     self.changed(cx);
                 }
             }
-            RoverPillAction::Plugin(action) => {
+            RoverPillAction::Plugin { action, .. } => {
                 self.apply(action, cx);
             }
+        }
+    }
+
+    fn show_selected_result(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = RoverPill::selected_result(&self.pills, &self.runner) {
+            self.selected_pill = index;
+            self.set_action_log("Selection", self.runner.selection_label());
+            self.changed(cx);
         }
     }
 
     fn apply(&mut self, action: PluginAction, cx: &mut Context<Self>) {
         match action {
             PluginAction::FocusWindow { id } => {
+                // Layout pane IDs are local to this shell, not Wayland client IDs.
                 self.layout.focus_window(id);
                 let focused = self.layout.focused_title().to_string();
                 self.set_action_log("Focus window", focused);
-                let _ = session::dispatch(&session::SessionRequest::FocusWindow { id });
             }
             PluginAction::SetWindowMode { mode } => {
                 self.mode = mode;
@@ -1780,11 +1733,11 @@ impl DesktopModel {
                 } else {
                     self.runner.select_previous();
                 }
-                self.set_action_log("Selection", self.runner.selection_label());
+                return self.show_selected_result(cx);
             }
             PluginAction::SelectResult { index } => {
                 self.runner.select(index);
-                self.set_action_log("Selection", self.runner.selection_label());
+                return self.show_selected_result(cx);
             }
             PluginAction::None => {}
         }
@@ -2657,7 +2610,7 @@ impl LauncherWindow {
             }
             let index = desktop.first_visible_result() + index;
             if let Some(pill) = desktop.pills.get(index).cloned() {
-                desktop.selected_pill = index;
+                desktop.select_pill(index);
                 desktop.execute_pill(pill, cx);
             }
         });
@@ -2695,9 +2648,8 @@ impl LauncherWindow {
             }
             let len = desktop.pills.len();
             if len > 0 {
-                desktop.selected_pill = (desktop.selected_pill + 1) % len;
+                desktop.select_pill((desktop.selected_pill + 1) % len);
             }
-            desktop.runner.select_next();
             desktop.changed(cx);
         });
     }
@@ -2727,13 +2679,12 @@ impl LauncherWindow {
             }
             let len = desktop.pills.len();
             if len > 0 {
-                desktop.selected_pill = if desktop.selected_pill == 0 {
+                desktop.select_pill(if desktop.selected_pill == 0 {
                     len - 1
                 } else {
                     desktop.selected_pill - 1
-                };
+                });
             }
-            desktop.runner.select_previous();
             desktop.changed(cx);
         });
     }
@@ -2889,7 +2840,11 @@ impl LauncherWindow {
                             TC_TEXT_SECONDARY,
                         )),
                 )
-                .child(icons::sf_icon(icons::SfSymbol::LockFill, 13.0, 0x34d399))
+                .child(icons::sf_icon(
+                    icons::SfSymbol::Globe,
+                    13.0,
+                    TC_TEXT_SECONDARY,
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -2910,7 +2865,11 @@ impl LauncherWindow {
                 );
         }
 
-        let selection = desktop.runner.selection_label();
+        let selection = if desktop.pills.is_empty() {
+            "0 results".to_string()
+        } else {
+            format!("{}/{}", desktop.selected_pill + 1, desktop.pills.len())
+        };
         let subtitle = if desktop.query.trim().is_empty() {
             shell_text_component(
                 "LauncherEmpty",
@@ -3131,7 +3090,7 @@ impl LauncherWindow {
             .on_click(move |_, _, cx| {
                 let p = pill_clone.clone();
                 desktop_entity.update(cx, |desktop, cx| {
-                    desktop.selected_pill = index;
+                    desktop.select_pill(index);
                     desktop.execute_pill(p, cx);
                 });
             });
@@ -5173,7 +5132,7 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
             } else {
                 format!("https://{}", rest.trim())
             };
-            if let Err(error) = Command::new("xdg-open").arg(&url).spawn() {
+            if let Err(error) = Command::new(plugin::URL_OPENER).arg(&url).spawn() {
                 eprintln!("could not open {url}: {error}");
                 return Some(1);
             }
@@ -5191,7 +5150,7 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
                 }
                 _ => plugin::browser_search_url("google", rest.trim()),
             };
-            if let Err(error) = Command::new("xdg-open").arg(&url).spawn() {
+            if let Err(error) = Command::new(plugin::URL_OPENER).arg(&url).spawn() {
                 eprintln!("could not search {url}: {error}");
                 return Some(1);
             }
@@ -5831,7 +5790,6 @@ mod tests {
         let term = RowOffsets::compute("> cargo test", ViewMode::Main, true);
         assert!(term.has_terminal);
         assert!(!term.has_url);
-        assert_eq!(term.command_offset, 1);
 
         let bang = RowOffsets::compute("! ls -la", ViewMode::Main, true);
         assert!(bang.has_terminal);
@@ -5842,7 +5800,6 @@ mod tests {
 
         let url = RowOffsets::compute("github.com/smithay", ViewMode::Main, true);
         assert!(url.has_url);
-        assert!(url.command_offset >= 1);
 
         let search_bang = RowOffsets::compute("!gh smithay", ViewMode::Main, true);
         assert!(search_bang.has_url);
@@ -5902,6 +5859,44 @@ mod tests {
     }
 
     #[test]
+    fn exact_commands_precede_suggestions_and_keep_their_runner_identity() {
+        let mut runner = Runner::new();
+        for (query, expected) in [
+            ("open settings", PluginAction::OpenSettings),
+            (
+                "niri",
+                PluginAction::SetWindowMode {
+                    mode: WindowMode::NiriStrip,
+                },
+            ),
+        ] {
+            runner.query = query.to_owned();
+            runner.update_with_windows(&[]);
+            let suggestion = RoverPill::browser(
+                "Open in Browser",
+                String::new(),
+                "🔗",
+                TC_ICON_SURFACE,
+                vec![],
+                plugin::BrowserCommand::Navigate("https://settings".into()),
+            );
+            let mut pills = vec![suggestion];
+            DesktopModel::append_results(&mut pills, &runner, WindowMode::Floating, query);
+            assert!(
+                matches!(&pills[0].action, RoverPillAction::Plugin { action, .. } if *action == expected)
+            );
+            assert_eq!(pills[1].result_index(), None);
+            for index in 0..runner.results.len() {
+                runner.select(index);
+                let row = RoverPill::selected_result(&pills, &runner).unwrap();
+                assert!(
+                    matches!(&pills[row].action, RoverPillAction::Plugin { action, .. } if Some(action) == runner.confirm().as_ref())
+                );
+            }
+        }
+    }
+
+    #[test]
     fn tinycast_row_classifier_assigns_linux_keycaps_and_sections() {
         let (sec, kind, glyph, _, _, keys) = classify_plugin_row(
             "Switch Room",
@@ -5913,7 +5908,7 @@ mod tests {
         assert_eq!(sec, "Favorites");
         assert_eq!(kind, "Window");
         assert_eq!(glyph, "⊞");
-        assert_eq!(keys, vec!["Super", "Space"]);
+        assert!(keys.is_empty());
 
         let (sec_snap, kind_snap, _, _, _, keys_snap) = classify_plugin_row(
             "Left Half",
@@ -5924,6 +5919,6 @@ mod tests {
         );
         assert_eq!(sec_snap, "Favorites");
         assert_eq!(kind_snap, "Window");
-        assert_eq!(keys_snap, vec!["Ctrl", "Alt", "←"]);
+        assert_eq!(keys_snap, vec!["Super", "Alt", "←"]);
     }
 }

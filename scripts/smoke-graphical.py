@@ -127,6 +127,7 @@ def smoke(phase, runtime, cleanup):
         args, app_ids = {
             "desktop": (["--open-settings", "--demo-layout"], [b"alpenglowed-desktop", b"alpenglowed-settings"]),
             "launcher": (["--query=!shrug"], launcher),
+            "exact": (["--query=open settings"], launcher),
             "dictionary": (["--query=define ephemeral"], launcher),
             "share": ([], launcher),
             "search": ([], launcher),
@@ -153,6 +154,13 @@ def smoke(phase, runtime, cleanup):
         def keys(*names):
             subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "--delay", "90", *names],
                            check=True, timeout=5)
+
+        if phase == "exact":
+            capture("exact-command", 1)
+            keys("Return")
+            app_ids = [*launcher, b"alpenglowed-settings"]
+            capture("exact-settings", 2)
+            return
 
         if phase == "browser":
             capture("browser", 0)
@@ -268,7 +276,7 @@ def smoke(phase, runtime, cleanup):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for phase in ("layout", "desktop", "launcher", "dictionary", "browser", "share", "search", "capture", "terminal"):
+    for phase in ("layout", "desktop", "launcher", "exact", "dictionary", "browser", "share", "search", "capture", "terminal"):
         with tempfile.TemporaryDirectory(dir="/tmp") as runtime, ExitStack() as cleanup:
             try:
                 smoke(phase, runtime, cleanup)
