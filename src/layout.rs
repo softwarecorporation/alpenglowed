@@ -148,7 +148,6 @@ impl LayoutAction {
         }
     }
 
-    #[cfg(test)]
     pub fn label(&self) -> &'static str {
         match self {
             Self::SplitRow => "split_row",
@@ -211,7 +210,6 @@ impl LayoutAction {
         }
     }
 
-    #[cfg(test)]
     pub fn from_label(label: &str) -> Option<Self> {
         match label
             .trim()

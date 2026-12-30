@@ -26,7 +26,8 @@ use smithay::{
             CompositorState,
         },
         selection::data_device::{
-            ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+            set_data_device_focus, ClientDndGrabHandler, DataDeviceHandler, DataDeviceState,
+            ServerDndGrabHandler,
         },
         selection::SelectionHandler,
         shell::{
@@ -343,7 +344,12 @@ impl SeatHandler for Alpenglowed {
     ) {
     }
 
-    fn focus_changed(&mut self, _seat: &Seat<Self>, focused: Option<&WlSurface>) {
+    fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        set_data_device_focus(
+            &self.display_handle,
+            seat,
+            focused.and_then(Resource::client),
+        );
         self.last_press = self.last_press.take().filter(|(_, target)| {
             focused.is_some_and(|focus| target.id().same_client_as(&focus.id()))
         });
