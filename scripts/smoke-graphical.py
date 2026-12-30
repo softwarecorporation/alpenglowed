@@ -127,6 +127,7 @@ def smoke(phase, runtime, cleanup):
         args, app_ids = {
             "desktop": (["--open-settings", "--demo-layout"], [b"alpenglowed-desktop", b"alpenglowed-settings"]),
             "launcher": (["--query=!shrug"], launcher),
+            "dictionary": (["--query=define ephemeral"], launcher),
             "share": ([], launcher),
             "search": ([], launcher),
             "capture": (["--query=>' sleep 1; printf %s%s aur ora"], launcher),
@@ -138,8 +139,16 @@ def smoke(phase, runtime, cleanup):
         start(phase + "-gpui", "target/debug/alpenglowed", *args)
         log = OUT / f"{phase}-gpui.log"
 
-        def capture(step, index):
-            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, app_ids), "painted", 20)
+        def capture(step, index, *expected):
+            def observe():
+                status = gpui_status(frame(step), log.read_bytes(), index, app_ids)
+                if status == "painted" and expected:
+                    missing = set(expected) - screen_words(step)
+                    if missing:
+                        return f"missing text: {sorted(missing)}"
+                return status
+
+            wait(step, observe, "painted", 20)
 
         def keys(*names):
             subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "--delay", "90", *names],
@@ -157,21 +166,23 @@ def smoke(phase, runtime, cleanup):
 
         if phase == "terminal":
             capture("terminal-start", 0)
+            if "linux" in screen_words("terminal-start"):
+                raise RuntimeError("uname output already present before the command")
             keys(*"sleep", "space", "1", "semicolon", *"uname", "Return")
-            time.sleep(1.5)
-            capture("terminal-result", 0)
-            terminal_result = frame("terminal-result")
+            capture("terminal-result", 0, "linux")
             keys(*"exit", "Return")
-            wait("shell exited", lambda: frame("terminal-exit") != terminal_result, True)
-            capture("terminal-exit", 0)
+            capture("terminal-exit", 0, "shell", "exited")
             return
 
         if phase == "capture":
             capture("capture-query", 1)
             keys("Return")
             # The output is a single word that does not appear in the input. No further keypress.
-            time.sleep(1.5)
-            capture("capture-result", 1)
+            capture("capture-result", 1, "aurora")
+            keys(*"uname")
+            subprocess.run(["xdotool", "mousemove", "--window", window, "830", "611", "click", "1"],
+                           check=True, timeout=5)
+            capture("terminal-footer", 1, "linux")
             return
 
         if phase in ("share", "search"):
@@ -183,9 +194,19 @@ def smoke(phase, runtime, cleanup):
                 app_ids = [*launcher, b"alpenglowed-browser"]
                 capture("search-result", 2)
                 return
-            keys("s", "h", "a", "r", "e")
-        if phase in ("launcher", "share"):
-            capture(phase, 1)
+            keys(*"reload", "Return")
+            capture("quicklinks-reload", 1, "browser", "window")
+            keys(*(["BackSpace"] * len("reload")), *"share")
+        copies = {
+            "launcher": "¯\\_(ツ)_/¯",
+            "share": "https://docs.rs",
+            "dictionary": "adj. Lasting for a very short time; transitory.",
+        }
+        if phase in copies:
+            if phase == "dictionary":
+                capture(phase, 1, "short", "time")
+            else:
+                capture(phase, 1)
             keys("Return")
             wait("copied", lambda: b".set_selection(" in log.read_bytes(), True)
             # Paste into a different Wayland client, not GPUI's own cached selection.
@@ -195,7 +216,7 @@ def smoke(phase, runtime, cleanup):
             wait("paste-ready", lambda: pasted.exists() and b".selection(wl_data_offer" in
                  (OUT / f"{phase}-paste.log").read_bytes(), True)
             keys("ctrl+shift+v")
-            wait("pasted", pasted.read_bytes, b"https://docs.rs" if phase == "share" else "¯\\_(ツ)_/¯".encode())
+            wait("pasted", pasted.read_bytes, copies[phase].encode())
             return
 
         # Settings must come forward on its own, not because the test raised it.
@@ -247,7 +268,7 @@ def smoke(phase, runtime, cleanup):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for phase in ("layout", "desktop", "launcher", "browser", "share", "search", "capture", "terminal"):
+    for phase in ("layout", "desktop", "launcher", "dictionary", "browser", "share", "search", "capture", "terminal"):
         with tempfile.TemporaryDirectory(dir="/tmp") as runtime, ExitStack() as cleanup:
             try:
                 smoke(phase, runtime, cleanup)
@@ -255,7 +276,7 @@ if __name__ == "__main__":
                 subprocess.run(["import", "-silent", "-window", "root", OUT / f"{phase}-failure.png"], timeout=4)
                 raise
 
-    # Stop both software renderers before running OCR on a shared CI worker.
+    # Defer static checks until both software renderers have stopped.
     settings = screen_words("desktop-settings")
     controls = {"split", "focus", "float", "move", "toggle", "cycle", "flip"}
     if not settings & {"windows", "system", "interface", "session"} or len(settings & controls) < 2:
@@ -272,12 +293,3 @@ if __name__ == "__main__":
     search = screen_words("search-result", "23%")
     if "duckduckgo" not in search:
         raise RuntimeError(f"Enter did not open the selected search engine: {sorted(search)}")
-    output = screen_words("capture-result")
-    if "aurora" not in output:
-        raise RuntimeError(f"missing delayed shell output: {sorted(output)}")
-    terminal = screen_words("terminal-result")
-    if "linux" not in terminal or "linux" in screen_words("terminal-start"):
-        raise RuntimeError(f"standalone shell did not paint uname output: {sorted(terminal)}")
-    exited = screen_words("terminal-exit")
-    if not {"shell", "exited"} <= exited:
-        raise RuntimeError(f"missing shell exit message: {sorted(exited)}")
