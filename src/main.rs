@@ -2178,27 +2178,47 @@ fn battery_value() -> Option<String> {
     None
 }
 
+/// Cached temperature for the status pills. This runs on the UI thread, so it
+/// never touches the network itself: a stale cache starts one background
+/// `curl` (capped at 3 s) and returns whatever is cached meanwhile.
 #[cfg(feature = "full")]
 fn temp_value() -> Option<String> {
+    cached_temperature(|| {
+        Command::new("curl")
+            .args(["-fsS", "--max-time", "3", "https://wttr.in/?format=%t"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(feature = "full")]
+fn cached_temperature(fetch: impl FnOnce() -> String + Send + 'static) -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: std::sync::OnceLock<Mutex<(Instant, String)>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((Instant::now(), String::new())));
-    let mut guard = cache.lock().ok()?;
-    if guard.0.elapsed() < Duration::from_secs(300) {
-        return Some(guard.1.clone()).filter(|s| !s.is_empty());
+    static CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    let cached = CACHE.lock().ok()?.clone();
+    let stale = cached
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(300));
+    if stale && !REFRESHING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            let temp = fetch();
+            // A failed fetch is cached too, so an offline machine retries
+            // every five minutes rather than on every repaint.
+            if let Ok(mut guard) = CACHE.lock() {
+                *guard = Some((Instant::now(), temp));
+            }
+            REFRESHING.store(false, Ordering::Release);
+        });
     }
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg("curl -s 'wttr.in?format=%t' 2>/dev/null")
-        .output()
-        .ok()?;
-    let temp = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if temp.is_empty() {
-        return None;
-    }
-    *guard = (Instant::now(), temp.clone());
-    Some(temp)
+    cached.map(|(_, temp)| temp).filter(|temp| !temp.is_empty())
 }
 
 #[cfg(not(feature = "full"))]
@@ -5109,7 +5129,10 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
             } else {
                 format!("https://{}", rest.trim())
             };
-            let _ = Command::new("xdg-open").arg(&url).spawn();
+            if let Err(error) = Command::new("xdg-open").arg(&url).spawn() {
+                eprintln!("could not open {url}: {error}");
+                return Some(1);
+            }
             println!("opened {url}");
             Some(0)
         }
@@ -5124,7 +5147,10 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
                 }
                 _ => plugin::browser_search_url("google", rest.trim()),
             };
-            let _ = Command::new("xdg-open").arg(&url).spawn();
+            if let Err(error) = Command::new("xdg-open").arg(&url).spawn() {
+                eprintln!("could not search {url}: {error}");
+                return Some(1);
+            }
             println!("searched {url}");
             Some(0)
         }
@@ -5133,7 +5159,10 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
                 eprintln!("usage: alpenglowed launch <app>");
                 return Some(2);
             }
-            let _ = Command::new(rest.trim()).spawn();
+            if let Err(error) = Command::new(rest.trim()).spawn() {
+                eprintln!("could not launch {}: {error}", rest.trim());
+                return Some(1);
+            }
             println!("launched {}", rest.trim());
             Some(0)
         }
@@ -5155,9 +5184,12 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
                 eprintln!("unknown niri action: {}", rest.trim());
                 return Some(2);
             };
-            let _ = session::dispatch(&session::SessionRequest::Layout {
+            if let Err(error) = session::dispatch(&session::SessionRequest::Layout {
                 action: action.clone(),
-            });
+            }) {
+                eprintln!("niri {} failed: {error}", action.label());
+                return Some(1);
+            }
             println!("niri {}", action.label());
             Some(0)
         }
@@ -5166,7 +5198,11 @@ fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
                 eprintln!("unknown window mode: {}", rest.trim());
                 return Some(2);
             };
-            let _ = session::dispatch(&session::SessionRequest::SetWindowMode { mode });
+            if let Err(error) = session::dispatch(&session::SessionRequest::SetWindowMode { mode })
+            {
+                eprintln!("mode {} failed: {error}", mode.label());
+                return Some(1);
+            }
             println!("mode {}", mode.label());
             Some(0)
         }
@@ -5602,6 +5638,20 @@ fn external_bar_state() -> Option<ExternalBarState> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "full")]
+    #[test]
+    fn temp_value_should_not_block_on_a_slow_network() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let value = cached_temperature(move || {
+            receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_default()
+        });
+        assert_eq!(value, None);
+        // A synchronous fetch would have timed out and dropped the receiver.
+        send.send("20C".to_string()).unwrap();
+    }
+
     #[test]
     fn html_list_items_should_extract_li_text() {
         assert_eq!(
@@ -5632,31 +5682,48 @@ mod tests {
 
     #[test]
     fn shell_row_component_should_render_launcher_row() {
-        let row = shell_row_component(">", "Tile windows", "window mode");
-        assert_eq!(row.0, ">");
-        assert_eq!(row.1, "Tile windows");
-        assert_eq!(row.2, "window mode");
+        let mut ctx = TemplateContext::new();
+        ctx.set("marker", TemplateValue::Str(">".into()));
+        ctx.set("title", TemplateValue::Str("Tile windows".into()));
+        ctx.set("subtitle", TemplateValue::Str("window mode".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "LauncherRow", &ctx).unwrap();
+        assert_eq!(
+            html_tag_texts(&html, &["strong", "h2", "p"]),
+            [">", "Tile windows", "window mode"]
+        );
     }
 
     #[test]
     fn shell_bar_component_should_render_launcher_bar() {
-        let bar = shell_bar_component("window", "1/6 window mode");
-        assert_eq!(bar.0, "window");
-        assert_eq!(bar.1, "1/6 window mode");
+        let mut ctx = TemplateContext::new();
+        ctx.set("query", TemplateValue::Str("window".into()));
+        ctx.set("meta", TemplateValue::Str("1/6 window mode".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "LauncherBar", &ctx).unwrap();
+        assert_eq!(
+            html_tag_texts(&html, &["h1", "p"]),
+            ["window", "1/6 window mode"]
+        );
     }
 
     #[test]
     fn shell_top_bar_title_component_should_render_header() {
-        let header = shell_top_bar_title_component("alpenglowed", "focused pane detail");
-        assert_eq!(header.0, "alpenglowed");
-        assert_eq!(header.1, "focused pane detail");
+        let mut ctx = TemplateContext::new();
+        ctx.set("title", TemplateValue::Str("alpenglowed".into()));
+        ctx.set("subtitle", TemplateValue::Str("focused pane detail".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "TopBarTitle", &ctx).unwrap();
+        assert_eq!(
+            html_tag_texts(&html, &["h1", "p"]),
+            ["alpenglowed", "focused pane detail"]
+        );
     }
 
     #[test]
     fn shell_top_bar_metric_component_should_render_value() {
-        let metric = shell_top_bar_metric_component("clock", "11:27");
-        assert_eq!(metric.0, "clock");
-        assert_eq!(metric.1, "11:27");
+        let mut ctx = TemplateContext::new();
+        ctx.set("label", TemplateValue::Str("clock".into()));
+        ctx.set("value", TemplateValue::Str("11:27".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "TopBarMetric", &ctx).unwrap();
+        assert_eq!(html_tag_texts(&html, &["strong", "p"]), ["clock", "11:27"]);
     }
 
     #[test]
@@ -5682,21 +5749,24 @@ mod tests {
 
     #[test]
     fn shell_section_header_component_should_render_settings_header() {
-        let header = shell_section_header_component("Windows", "root row");
-        assert_eq!(header.0, "Windows");
-        assert_eq!(header.1, "root row");
+        let mut ctx = TemplateContext::new();
+        ctx.set("title", TemplateValue::Str("Windows".into()));
+        ctx.set("detail", TemplateValue::Str("root row".into()));
+        let html =
+            render_component_file_to_html(SHELL_CREPUS, "SettingsSectionHeader", &ctx).unwrap();
+        assert_eq!(html_tag_texts(&html, &["h2", "p"]), ["Windows", "root row"]);
     }
 
     #[test]
     fn shell_status_row_component_should_render_settings_pills() {
-        let row = shell_status_row_component("tiling", "3 tiled 1 floating", "Workspace");
+        let mut ctx = TemplateContext::new();
+        ctx.set("mode", TemplateValue::Str("tiling".into()));
+        ctx.set("layout", TemplateValue::Str("3 tiled 1 floating".into()));
+        ctx.set("focused", TemplateValue::Str("Workspace".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "SettingsStatusRow", &ctx).unwrap();
         assert_eq!(
-            row,
-            vec![
-                "tiling".to_string(),
-                "3 tiled 1 floating".to_string(),
-                "Workspace".to_string()
-            ]
+            html_list_items(&html),
+            ["tiling", "3 tiled 1 floating", "Workspace"]
         );
     }
 
@@ -5774,18 +5844,6 @@ mod tests {
         assert!(ViewMode::Browser.in_submenu());
         assert!(ViewMode::Terminal.in_submenu());
 
-        assert_eq!(
-            handle_cli_subcommand(&["niri".to_string(), "cycle-column-width".to_string()]),
-            Some(0)
-        );
-        assert_eq!(
-            handle_cli_subcommand(&["niri".to_string(), "room-focus".to_string()]),
-            Some(0)
-        );
-        assert_eq!(
-            handle_cli_subcommand(&["mode".to_string(), "niri".to_string()]),
-            Some(0)
-        );
         assert_eq!(
             handle_cli_subcommand(&["niri".to_string(), "invalid-action".to_string()]),
             Some(2)
