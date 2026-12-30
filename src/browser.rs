@@ -929,6 +929,11 @@ pub fn detach_native_webview() {
 /// browser shows a "not implemented" panel and disables navigation and zoom
 /// instead of offering controls that do nothing.
 pub const NATIVE_WEBVIEW: bool = cfg!(target_os = "macos");
+const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
 
 pub fn set_native_webview_hidden(hidden: bool) {
     #[cfg(target_os = "macos")]
@@ -1377,18 +1382,20 @@ impl StandaloneBrowserWindow {
         } else {
             list.push(OmnibarCandidate {
                 title: "New Tab".to_string(),
-                subtitle: "Open blank tab (⌘T)".to_string(),
+                subtitle: format!("Open blank tab ({COMMAND_KEY}T)"),
                 icon: SfSymbol::Plus,
                 icon_color: 0x94a3b8,
                 action: OmnibarAction::NewTab,
             });
-            list.push(OmnibarCandidate {
-                title: "Reload Page".to_string(),
-                subtitle: "Refresh current page (⌘R)".to_string(),
-                icon: SfSymbol::ArrowUturnBackward,
-                icon_color: 0x94a3b8,
-                action: OmnibarAction::Reload,
-            });
+            if NATIVE_WEBVIEW {
+                list.push(OmnibarCandidate {
+                    title: "Reload Page".to_string(),
+                    subtitle: format!("Refresh current page ({COMMAND_KEY}R)"),
+                    icon: SfSymbol::ArrowUturnBackward,
+                    icon_color: 0x94a3b8,
+                    action: OmnibarAction::Reload,
+                });
+            }
             list.push(OmnibarCandidate {
                 title: "Copy URL".to_string(),
                 subtitle: self.active_url(),
@@ -1398,7 +1405,7 @@ impl StandaloneBrowserWindow {
             });
             list.push(OmnibarCandidate {
                 title: "Bookmark Page".to_string(),
-                subtitle: "Toggle bookmark for active page (⌘D)".to_string(),
+                subtitle: format!("Toggle bookmark for active page ({COMMAND_KEY}D)"),
                 icon: SfSymbol::Bookmark,
                 icon_color: 0xf59e0b,
                 action: OmnibarAction::Bookmark,
@@ -1423,7 +1430,7 @@ impl StandaloneBrowserWindow {
             }
             list.push(OmnibarCandidate {
                 title: "Close Tab".to_string(),
-                subtitle: "Close current active tab (⌘W)".to_string(),
+                subtitle: format!("Close current active tab ({COMMAND_KEY}W)"),
                 icon: SfSymbol::Xmark,
                 icon_color: 0xf87171,
                 action: OmnibarAction::CloseTab,
@@ -2196,7 +2203,7 @@ impl Render for StandaloneBrowserWindow {
                                             .font(font("Geist Mono"))
                                             .text_size(px(10.5))
                                             .text_color(rgb(TC_TEXT_FAINT))
-                                            .child("⌘K"),
+                                            .child(format!("{COMMAND_KEY}K")),
                                     ),
                             ),
                     ),
@@ -2738,6 +2745,12 @@ mod tests {
         let cands = win.omnibar_candidates();
         assert!(!cands.is_empty());
         assert!(cands.iter().any(|c| c.title == "New Tab"));
+        assert_eq!(
+            cands
+                .iter()
+                .any(|c| matches!(c.action, OmnibarAction::Reload)),
+            cfg!(target_os = "macos")
+        );
         assert!(cands.iter().any(|c| c.title == "Duplicate Tab"));
         assert!(cands.iter().any(|c| c.title.starts_with("Switch to Tab")));
 
