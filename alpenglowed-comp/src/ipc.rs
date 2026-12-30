@@ -11,11 +11,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixListener;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_LINE_BYTES: usize = 64 * 1024;
 const MAX_CLIENTS: usize = 32;
@@ -48,6 +48,12 @@ fn check_socket_parent(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn bind_private(path: &Path) -> io::Result<UnixListener> {
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
+}
+
 /// A nested compositor inherits the parent's address. Bind atomically and never
 /// unlink an existing socket (or any other file) to claim its name.
 pub fn bind_session(
@@ -55,8 +61,14 @@ pub fn bind_session(
     runtime: &Path,
 ) -> io::Result<(UnixListener, PathBuf)> {
     if let Some(path) = requested {
-        check_socket_parent(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-        match UnixListener::bind(&path) {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        check_socket_parent(parent)?;
+        // Without SO_PEERCRED the directory must protect the socket even before chmod.
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if parent.metadata()?.mode() & 0o011 != 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        match bind_private(&path) {
             Ok(listener) => return Ok((listener, path)),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
             Err(e) => return Err(e),
@@ -98,7 +110,7 @@ pub fn bind_session(
     // A previous login may have left a socket with this PID behind.
     let mut suffix = 0;
     loop {
-        match UnixListener::bind(&path) {
+        match bind_private(&path) {
             Ok(listener) => return Ok((listener, path)),
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                 suffix += 1;
@@ -131,6 +143,15 @@ pub fn listen<State: 'static>(
                     let Ok((stream, _)) = listener.accept() else {
                         break;
                     };
+                    let deadline = Instant::now() + READ_TIMEOUT;
+                    // bind() already listens before chmod runs. Authenticate even
+                    // connections queued during that interval, before allocating a slot.
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    if !smithay::reexports::rustix::net::sockopt::socket_peercred(&stream)
+                        .is_ok_and(|peer| peer.uid == geteuid())
+                    {
+                        continue;
+                    }
                     if timers.borrow().len() >= MAX_CLIENTS || stream.set_nonblocking(true).is_err()
                     {
                         continue;
@@ -144,6 +165,10 @@ pub fn listen<State: 'static>(
                         move |_, stream, state| {
                             let result = match line.read(&mut &**stream) {
                                 Ok(None) => return Ok(PostAction::Continue),
+                                // Readiness may run before an already expired timer.
+                                Ok(Some(_)) if Instant::now() >= deadline => {
+                                    Err("read timeout".into())
+                                }
                                 Ok(Some(payload)) => dispatch(state, &payload),
                                 Err(e) => Err(e.to_string()),
                             };
@@ -166,16 +191,13 @@ pub fn listen<State: 'static>(
                     };
                     let expired = Rc::clone(&timers);
                     let on_timeout = weak.clone();
-                    match handle.insert_source(
-                        Timer::from_duration(READ_TIMEOUT),
-                        move |_, _, _| {
-                            expired.borrow_mut().remove(&fd);
-                            if let Some(handle) = on_timeout.upgrade() {
-                                handle.remove(client);
-                            }
-                            TimeoutAction::Drop
-                        },
-                    ) {
+                    match handle.insert_source(Timer::from_deadline(deadline), move |_, _, _| {
+                        expired.borrow_mut().remove(&fd);
+                        if let Some(handle) = on_timeout.upgrade() {
+                            handle.remove(client);
+                        }
+                        TimeoutAction::Drop
+                    }) {
                         Ok(timer) => {
                             timers.borrow_mut().insert(fd, timer);
                         }
@@ -234,18 +256,19 @@ impl IpcLine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn nested_sessions_leave_the_parent_listener_reachable() {
         let dir = std::env::temp_dir().join(format!("alp-ipc-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
         let requested = dir.join("parent.sock");
         let (parent, path) = bind_session(Some(requested.clone()), &dir).unwrap();
         assert_eq!(path, requested);
         let (child, nested) = bind_session(Some(path.clone()), &dir).unwrap();
         assert_ne!(path, nested);
         for (listener, address, payload) in [(parent, path, "parent"), (child, nested, "child")] {
+            assert_eq!(address.metadata().unwrap().mode() & 0o777, 0o600);
             let mut client = UnixStream::connect(&address).unwrap();
             writeln!(client, "{payload}").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -356,6 +379,35 @@ mod tests {
         reply.clear();
         next.read_to_string(&mut reply).unwrap();
         assert_eq!(reply, "ok\n");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn delayed_poll_never_dispatches_a_late_command() {
+        let path = std::env::temp_dir().join(format!("alp-late-{}.sock", std::process::id()));
+        let mut event_loop = EventLoop::try_new().unwrap();
+        listen(
+            &event_loop,
+            UnixListener::bind(&path).unwrap(),
+            |seen: &mut String, line| {
+                seen.push_str(line);
+                Ok(())
+            },
+        )
+        .unwrap();
+        let mut seen = String::new();
+        let mut peer = UnixStream::connect(&path).unwrap();
+        event_loop
+            .dispatch(Duration::from_secs(1), &mut seen)
+            .unwrap();
+        std::thread::sleep(READ_TIMEOUT);
+        peer.write_all(b"late\n").unwrap();
+        let mut fresh = UnixStream::connect(&path).unwrap();
+        fresh.write_all(b"fresh\n").unwrap();
+        for _ in 0..3 {
+            event_loop.dispatch(Duration::ZERO, &mut seen).unwrap();
+        }
+        assert_eq!(seen, "fresh\n");
         std::fs::remove_file(path).unwrap();
     }
 
