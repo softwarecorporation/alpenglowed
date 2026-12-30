@@ -332,6 +332,23 @@ impl Read for OutputPipe {
     }
 }
 
+// Only the last three bytes can start a scalar crossing the read or preview
+// boundary. Keep malformed input for lossy decoding, even before a split scalar.
+fn preview_end(bytes: &[u8]) -> usize {
+    let end = bytes.len().min(PREVIEW_BYTES);
+    for start in (end.saturating_sub(3)..end).rev() {
+        let width = bytes[start].leading_ones() as usize;
+        if (2..=4).contains(&width) && start + width > end {
+            let scalar = &bytes[start..bytes.len().min(start + width)];
+            return match std::str::from_utf8(scalar) {
+                Err(e) if e.error_len().is_some() => end,
+                _ => start,
+            };
+        }
+    }
+    end
+}
+
 // The fence can immediately follow unterminated output. Match it on raw bytes
 // before doing any lossy conversion or ANSI cleanup of the user's text.
 fn drain_output(
@@ -343,7 +360,7 @@ fn drain_output(
 ) -> bool {
     let mut buf = Vec::new();
     let mut position = None;
-    let mut previewed = 0;
+    let mut previewed = Some(0);
     loop {
         // A background `printf` at the prompt may have no following newline
         // or fence. Publish the available text and extend that same row later.
@@ -372,20 +389,23 @@ fn drain_output(
         } else {
             // Retain the raw line for final decoding, but stop rendering its
             // prefix once the preview is full. Only the tail can hide a split fence.
-            if previewed == PREVIEW_BYTES {
+            let Some(previous) = previewed else {
                 continue;
-            }
+            };
             let start = buf.len().saturating_sub(fence.len());
             let prefix = buf[start..]
                 .iter()
                 .rposition(|&b| b == fence[0])
                 .map(|i| start + i)
                 .filter(|&i| fence.starts_with(&buf[i..]));
-            let visible = prefix.unwrap_or(buf.len()).min(PREVIEW_BYTES);
-            if visible == previewed {
+            let available = prefix.unwrap_or(buf.len());
+            let visible = preview_end(&buf[..available]);
+            // At most three more bytes can disambiguate a lead byte at the cap.
+            let pending = visible < PREVIEW_BYTES && available < PREVIEW_BYTES + 3;
+            previewed = pending.then_some(visible);
+            if visible == previous {
                 continue;
             }
-            previewed = visible;
             &buf[..visible]
         };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
@@ -407,7 +427,7 @@ fn drain_output(
         }
         if complete {
             position = None;
-            previewed = 0;
+            previewed = Some(0);
             buf.clear();
         }
     }
@@ -1355,18 +1375,19 @@ mod tests {
     #[test]
     fn long_partial_output_has_a_bounded_preview_and_an_exact_final_row() {
         let console = console();
+        let prefix = PREVIEW_BYTES - 1;
         let bytes = 256 * 1024;
         // Hold the command open after writing the large prefix. The other
         // stream reports readiness so no timing assumption is needed.
         console.write(&format!(
-            "printf '%0{bytes}d' 0; echo ready >&2; IFS= read -r tail; \
+            "printf '%0{prefix}dé%0{bytes}d' 0 0; echo ready >&2; IFS= read -r tail; \
              printf '\\033[32m%s\\033[0m' \"$tail\""
         ));
         let partial = wait_until(&console, |blocks| {
             blocks.first().is_some_and(|block| {
                 block.running
                     && block.output.iter().any(|line| line == "err: ready")
-                    && block.output.iter().any(|line| line.starts_with('0'))
+                    && block.output.iter().any(|line| line.len() >= prefix)
             })
         });
         let preview = partial[0]
@@ -1374,14 +1395,52 @@ mod tests {
             .iter()
             .find(|line| line.starts_with('0'))
             .unwrap();
-        assert!(preview.len() <= PREVIEW_BYTES);
+        let zeros = "0".repeat(prefix);
+        assert_eq!(preview, &zeros);
         console.write("tail");
         let blocks = wait_for(&console, |blocks| blocks.len() == 1);
         assert_eq!(blocks[0].exit_code, Some(0));
         assert_eq!(blocks[0].output.len(), 2);
-        let expected = format!("{}tail", "0".repeat(bytes));
+        let expected = format!("{zeros}é{}tail", "0".repeat(bytes));
         assert!(blocks[0].output.contains(&expected));
         assert_eq!(console.output(), blocks[0].output);
+    }
+
+    #[test]
+    fn preview_distinguishes_a_split_scalar_from_a_bad_continuation_at_the_cap() {
+        let mut bytes = vec![b'a'; PREVIEW_BYTES - 1];
+        bytes.extend_from_slice("🌄".as_bytes());
+        for end in PREVIEW_BYTES..=bytes.len() {
+            assert_eq!(preview_end(&bytes[..end]), PREVIEW_BYTES - 1);
+        }
+        assert_eq!(preview_end(&bytes[3..]), PREVIEW_BYTES); // Exact fit.
+        *bytes.last_mut().unwrap() = b'!';
+        assert_eq!(preview_end(&bytes), PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn partial_utf8_waits_for_continuations_but_keeps_real_errors() {
+        let console = console();
+        // Invalid FF, then é and € split across reads, then a truncated lead at the fence.
+        console.write(
+            r"printf '\377\303'; read step; printf '\251\342\202'; read step; printf '\254\303'",
+        );
+        let first = wait_until(&console, |blocks| {
+            blocks
+                .first()
+                .is_some_and(|block| block.running && !block.output.is_empty())
+        });
+        assert_eq!(first[0].output, ["\u{fffd}"]);
+        console.write("next");
+        let second = wait_until(&console, |blocks| {
+            blocks.first().is_some_and(|block| {
+                block.running && block.output.iter().any(|line| line.contains('é'))
+            })
+        });
+        assert_eq!(second[0].output, ["\u{fffd}é"]);
+        console.write("done");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 1);
+        assert_eq!(blocks[0].output, ["\u{fffd}é€\u{fffd}"]);
     }
 
     #[test]
