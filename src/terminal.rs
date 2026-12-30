@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Write};
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc, Mutex};
@@ -21,12 +23,19 @@ use crate::components::Theme;
 use crate::icons::{self, SfSymbol};
 
 const SHELL: &str = "sh";
+const SIGKILL: i32 = 9;
+
+unsafe extern "C" {
+    fn killpg(group: i32, signal: i32) -> i32;
+}
 
 // Pass the driver via -c, never through stdin: a foreground `read` must receive
 // precisely the next submitted line. The reverse direction of the stdin socket
 // carries NUL-delimited command, status and PWD records, never command output.
-// Fence both output pipes before accepting a completion, including on `exit`.
+// Save all three descriptors before user `exec` redirections. Fence both output
+// streams at each boundary, including on `exit`, independently of those changes.
 const SHELL_DRIVER: &str = r#"
+exec 7<&0 8>&1 9>&2
 __ag_token=$1
 shift
 __ag_seq=0
@@ -35,20 +44,27 @@ __ag_active=
 __ag_newline='
 '
 __ag_restore() { return "$1"; }
+__ag_fence() {
+    command printf '\036%s:%d:%s\037\n' "$__ag_token" "$__ag_seq" "$1" >&8
+    command printf '\036%s:%d:%s\037\n' "$__ag_token" "$__ag_seq" "$1" >&9
+}
 __ag_finish() {
     [ -n "$__ag_active" ] || return 0
-    command printf '\036%s:%d\037\n' "$__ag_token" "$__ag_seq"
-    command printf '\036%s:%d\037\n' "$__ag_token" "$__ag_seq" >&2
-    command printf '%d\000%s\000' "$1" "$PWD" >&0
+    __ag_fence end
+    command printf '%d\000%s\000%s\000' "$1" "$PWD" "${2-next}" >&7
     __ag_active=
 }
-trap '__ag_finish "$?"' 0
-while IFS= read -r __ag_source; do
-    case "$__ag_source" in *[![:space:]]*) ;; *) continue ;; esac
+trap '__ag_finish "$?" exit' 0
+while IFS= read -r __ag_source <&7; do
+    # Trim only for dispatch, not the text passed to eval, read or a here-document.
+    __ag_cmd=${__ag_source#"${__ag_source%%[![:space:]]*}"}
+    __ag_cmd=${__ag_cmd%"${__ag_cmd##*[![:space:]]}"}
+    [ -n "$__ag_cmd" ] || continue
     __ag_seq=$((__ag_seq + 1))
     __ag_active=1
-    command printf '%s\000' "$__ag_source" >&0
-    if [ "$__ag_source" = clear ]; then
+    __ag_fence begin
+    command printf '%s\000' "$__ag_source" >&7
+    if [ "$__ag_cmd" = clear ]; then
         __ag_status=0
     else
         # Parse without executing. An unfinished quote, compound command or
@@ -63,7 +79,7 @@ while IFS= read -r __ag_source; do
             fi
             case "$__ag_check" in
                 *"$__ag_token"*)
-                    IFS= read -r __ag_more || exit 2
+                    IFS= read -r __ag_more <&7 || exit 2
                     __ag_source="$__ag_source$__ag_newline$__ag_more" ;;
                 *)
                     command printf '%s\n' "$__ag_check" >&2
@@ -121,9 +137,16 @@ impl TerminalBlock {
     }
 }
 
+// A partial line may be extended after the other stream has printed more lines.
+struct OutputPosition {
+    block: usize,
+    flat: usize,
+}
+
 struct TerminalSharedState {
     blocks: VecDeque<TerminalBlock>,
     flat_output: VecDeque<String>,
+    flat_start: usize,
     current_cwd: String,
     git_branch: Option<String>,
     next_id: usize,
@@ -143,7 +166,7 @@ impl TerminalSharedState {
     fn begin(&mut self, command: String) -> usize {
         let id = self.next_id;
         self.next_id += 1;
-        if command == "clear" {
+        if command.trim() == "clear" {
             self.blocks.clear();
             self.flat_output.clear();
         } else {
@@ -165,17 +188,35 @@ impl TerminalSharedState {
         id
     }
 
-    fn append(&mut self, id: usize, line: String) {
+    fn append(&mut self, id: usize, line: String, position: &mut Option<OutputPosition>) {
         let Some(block) = self.blocks.iter_mut().find(|block| block.id == id) else {
             return; // The user cleared the thread while this command was running.
         };
-        if block.output.len() < 200 {
-            block.output.push(line.clone());
+        if let Some(position) = position {
+            if let Some(text) = block.output.get_mut(position.block) {
+                text.clone_from(&line);
+            }
+            if let Some(text) = position
+                .flat
+                .checked_sub(self.flat_start)
+                .and_then(|i| self.flat_output.get_mut(i))
+            {
+                *text = line;
+            }
+        } else {
+            *position = Some(OutputPosition {
+                block: block.output.len(),
+                flat: self.flat_start + self.flat_output.len(),
+            });
+            if block.output.len() < 200 {
+                block.output.push(line.clone());
+            }
+            if self.flat_output.len() >= 1000 {
+                self.flat_output.pop_front();
+                self.flat_start += 1;
+            }
+            self.flat_output.push_back(line);
         }
-        if self.flat_output.len() >= 1000 {
-            self.flat_output.pop_front();
-        }
-        self.flat_output.push_back(line);
         self.changed();
     }
 }
@@ -183,7 +224,9 @@ impl TerminalSharedState {
 pub struct TerminalConsole {
     child: Child,
     state: Arc<Mutex<TerminalSharedState>>,
-    input_tx: mpsc::Sender<String>,
+    input_tx: Option<mpsc::Sender<String>>,
+    sockets: [Arc<UnixStream>; 3],
+    workers: Vec<thread::JoinHandle<()>>,
 }
 
 pub fn shorten_home_path(path: &str) -> String {
@@ -238,16 +281,40 @@ fn drain_output(
     stderr: bool,
 ) -> bool {
     let mut buf = Vec::new();
+    let mut position = None;
     loop {
-        buf.clear();
-        if !matches!(reader.read_until(b'\n', &mut buf), Ok(1..)) {
-            return false;
-        }
+        // A background `printf` at the prompt may have no following newline
+        // or fence. Publish the available text and extend that same row later.
+        let chunk = match reader.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok([]) | Err(_) => return false,
+            Ok(chunk) => chunk,
+        };
+        let size = chunk
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(chunk.len(), |i| i + 1);
+        buf.extend_from_slice(&chunk[..size]);
+        reader.consume(size);
         if buf == fence {
             return true;
         }
         let end = buf.strip_suffix(fence);
-        let line = end.unwrap_or_else(|| buf.strip_suffix(b"\n").unwrap_or(&buf));
+        let complete = buf.ends_with(b"\n");
+        let line = if complete {
+            end.unwrap_or(&buf[..buf.len() - 1])
+        } else {
+            // A fence can itself be split across socket reads.
+            let prefix = buf
+                .iter()
+                .rposition(|&b| b == fence[0])
+                .filter(|&i| fence.starts_with(&buf[i..]));
+            let visible = &buf[..prefix.unwrap_or(buf.len())];
+            if visible.is_empty() {
+                continue;
+            }
+            visible
+        };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let clean = strip_ansi(&String::from_utf8_lossy(line));
         let output = if stderr {
@@ -255,11 +322,19 @@ fn drain_output(
         } else {
             clean
         };
-        if let Ok(mut state) = state.lock() {
-            state.append(id, output);
+        let Ok(mut state) = state.lock() else {
+            return false;
+        };
+        if !state.alive {
+            return false;
         }
+        state.append(id, output, &mut position);
         if end.is_some() {
             return true;
+        }
+        if complete {
+            position = None;
+            buf.clear();
         }
     }
 }
@@ -271,26 +346,28 @@ impl TerminalConsole {
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| "~".to_string());
         let (control, shell) = UnixStream::pair().ok()?;
-        let mut stdin = control.try_clone().ok()?;
+        let (stdout, out) = UnixStream::pair().ok()?;
+        let (stderr, err) = UnixStream::pair().ok()?;
+        let sockets = [control, stdout, stderr].map(Arc::new);
+        let [control, stdout, stderr] = sockets.clone();
+        let stdin = control.clone();
         let token = format!("{:016x}", RandomState::new().hash_one(()));
-        let mut child = Command::new(SHELL)
+        let child = Command::new(SHELL)
             .args(["-c", SHELL_DRIVER, SHELL, &token])
             .env("PWD", &initial_cwd)
+            .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(shell)))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdout(Stdio::from(OwnedFd::from(out)))
+            .stderr(Stdio::from(OwnedFd::from(err)))
             .spawn()
             .ok()?;
-
-        let mut stdout = BufReader::new(child.stdout.take()?);
-        let mut stderr = BufReader::new(child.stderr.take()?);
-        let mut control = BufReader::new(control);
 
         let git_branch = detect_git_branch(&initial_cwd);
 
         let state = Arc::new(Mutex::new(TerminalSharedState {
             blocks: VecDeque::new(),
             flat_output: VecDeque::new(),
+            flat_start: 0,
             current_cwd: shorten_home_path(&initial_cwd),
             git_branch,
             next_id: 1,
@@ -301,25 +378,37 @@ impl TerminalConsole {
         let (input_tx, input_rx) = mpsc::channel::<String>();
 
         let shared = state.clone();
-        thread::spawn(move || {
+        let reader = thread::spawn(move || {
+            let mut control = BufReader::new(control.as_ref());
+            let mut stdout = BufReader::new(stdout.as_ref());
+            let mut stderr = BufReader::new(stderr.as_ref());
+            // Either stream can fill while the other is silent. Cross each
+            // boundary on both before switching the owner of subsequent bytes.
+            let mut drain = |id, seq, phase: &str| {
+                let fence = format!("\x1e{token}:{seq}:{phase}\x1f\n");
+                let fence = fence.as_bytes();
+                thread::scope(|scope| {
+                    let err = scope.spawn(|| drain_output(&mut stderr, &shared, id, fence, true));
+                    let out = drain_output(&mut stdout, &shared, id, fence, false);
+                    err.join().unwrap_or(false) && out
+                })
+            };
+            let mut id = 0;
             for seq in 1u64.. {
+                // Stay blocked on output, not control, at the prompt. A late
+                // background write still belongs to the preceding block.
+                if !drain(id, seq, "begin") {
+                    break;
+                }
                 let Some(command) = read_field(&mut control) else {
                     break;
                 };
                 let started = Instant::now();
-                let id = match shared.lock() {
-                    Ok(mut state) => state.begin(command),
-                    Err(_) => break,
+                id = match shared.lock() {
+                    Ok(mut state) if state.alive => state.begin(command),
+                    _ => break,
                 };
-                let fence = format!("\x1e{token}:{seq}\x1f\n");
-                let fence = fence.as_bytes();
-                // Either pipe can fill while the other is silent. Wait for both
-                // readers before attributing any bytes to the next execution.
-                let drained = thread::scope(|scope| {
-                    let err = scope.spawn(|| drain_output(&mut stderr, &shared, id, fence, true));
-                    let out = drain_output(&mut stdout, &shared, id, fence, false);
-                    err.join().unwrap_or(false) && out
-                });
+                let drained = drain(id, seq, "end");
                 let elapsed = started.elapsed().as_millis();
                 let code = if drained {
                     read_field(&mut control).and_then(|field| field.parse::<i32>().ok())
@@ -327,10 +416,15 @@ impl TerminalConsole {
                     None
                 };
                 let cwd = code.and_then(|_| read_field(&mut control));
+                // An exiting shell may leave descriptors open in background jobs.
+                let next = cwd.is_some() && read_field(&mut control).as_deref() == Some("next");
                 let branch = cwd.as_deref().and_then(detect_git_branch);
                 let Ok(mut state) = shared.lock() else {
                     break;
                 };
+                if !state.alive {
+                    return;
+                }
                 if let Some(block) = state.blocks.iter_mut().find(|block| block.id == id) {
                     block.running = false;
                     block.exit_code = code;
@@ -339,15 +433,21 @@ impl TerminalConsole {
                 let Some(cwd) = cwd else { break };
                 state.current_cwd = shorten_home_path(&cwd);
                 state.git_branch = branch;
+                if !next {
+                    break;
+                }
                 state.changed();
             }
             if let Ok(mut state) = shared.lock() {
-                state.alive = false;
-                state.changed();
+                if state.alive {
+                    state.alive = false;
+                    state.changed();
+                }
             }
         });
 
-        thread::spawn(move || {
+        let writer = thread::spawn(move || {
+            let mut stdin = stdin.as_ref();
             for line in input_rx {
                 if writeln!(stdin, "{line}").is_err() {
                     break;
@@ -358,7 +458,9 @@ impl TerminalConsole {
         let console = TerminalConsole {
             child,
             state,
-            input_tx,
+            input_tx: Some(input_tx),
+            sockets,
+            workers: vec![reader, writer],
         };
 
         if matches!(
@@ -374,8 +476,8 @@ impl TerminalConsole {
     /// Submit raw input. Only the shell knows whether this starts a command,
     /// continues a here-document, or supplies data to a foreground program.
     pub fn write(&self, line: &str) {
-        if self.is_alive() {
-            let _ = self.input_tx.send(line.to_owned());
+        if let Some(input) = self.input_tx.as_ref().filter(|_| self.is_alive()) {
+            let _ = input.send(line.to_owned());
         }
     }
 
@@ -509,8 +611,21 @@ impl Drop for TerminalConsole {
             state.alive = false;
             state.changed();
         }
-        let _ = self.child.kill();
+        drop(self.input_tx.take());
+        // A child can keep inherited descriptors open after the shell dies.
+        // Shutdown wakes blocked reads and writes even in that case.
+        for socket in &self.sockets {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        // SAFETY: process_group(0) made the shell the leader of a private
+        // process group. Its PID cannot be reused before our wait below.
+        if unsafe { killpg(self.child.id() as i32, SIGKILL) } != 0 {
+            let _ = self.child.kill();
+        }
         let _ = self.child.wait();
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -1040,6 +1155,7 @@ pub fn open_standalone_terminal_window(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::process::ExitStatusExt;
     use std::time::Duration;
 
     fn console() -> TerminalConsole {
@@ -1052,17 +1168,35 @@ mod tests {
         console: &TerminalConsole,
         ready: impl Fn(&[TerminalBlock]) -> bool,
     ) -> Vec<TerminalBlock> {
+        wait_until(console, |blocks| {
+            ready(blocks) && blocks.iter().all(|block| !block.running)
+        })
+    }
+
+    fn wait_until(
+        console: &TerminalConsole,
+        ready: impl Fn(&[TerminalBlock]) -> bool,
+    ) -> Vec<TerminalBlock> {
+        try_until(|| {
+            let blocks = console.blocks();
+            ready(&blocks).then_some(blocks)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "timed out waiting for sh (alive={}): {:?}",
+                console.is_alive(),
+                console.blocks()
+            );
+        })
+    }
+
+    fn try_until<T>(mut check: impl FnMut() -> Option<T>) -> Option<T> {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let blocks = console.blocks();
-            if ready(&blocks) && blocks.iter().all(|block| !block.running) {
-                return blocks;
+            let value = check();
+            if value.is_some() || Instant::now() >= deadline {
+                return value;
             }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for sh (alive={}): {blocks:?}",
-                console.is_alive()
-            );
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -1148,6 +1282,124 @@ mod tests {
     }
 
     #[test]
+    fn exec_redirections_persist_without_redirecting_completion() {
+        let console = console();
+        console.write("exec 3>&1 4>&2 >/dev/null");
+        console.write("echo hidden; echo visible >&2; false");
+        console.write("saved=$?; exec 2>/dev/null");
+        console.write("echo hidden >&2; cd /");
+        console.write("exec 1>&3 2>&4 3>&- 4>&-");
+        console.write("echo $saved:$PWD");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 6);
+        assert!(console.is_alive());
+        assert_eq!(blocks[4].exit_code, Some(1));
+        assert_eq!(blocks[4].output, ["err: visible"]);
+        assert_eq!(blocks[0].output, ["1:/"]);
+        assert_eq!(console.output(), ["err: visible", "1:/"]);
+    }
+
+    #[test]
+    fn background_output_is_visible_at_the_prompt_and_stays_with_its_block() {
+        let console = console();
+        console.write("echo first; (sleep 0.1; echo late; printf last; printf warning >&2) &");
+        // No second submission to wake the readers. Wait for actual data, not a delay.
+        let before = wait_for(&console, |blocks| {
+            blocks.first().is_some_and(|block| {
+                block.output.iter().any(|line| line == "last")
+                    && block.output.iter().any(|line| line == "err: warning")
+            })
+        });
+        let stdout: Vec<_> = before[0]
+            .output
+            .iter()
+            .filter(|line| !line.starts_with("err:"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(stdout, ["first", "late", "last"]);
+        assert_eq!(console.output(), before[0].output);
+        assert_eq!(before[0].exit_code, Some(0));
+        console.write("echo next");
+        let after = wait_for(&console, |blocks| blocks.len() == 2);
+        assert_eq!(after[1], before[0]);
+        assert_eq!(after[0].output, ["next"]);
+        assert_eq!(
+            console.output(),
+            [before[0].output.clone(), after[0].output.clone()].concat()
+        );
+    }
+
+    #[test]
+    fn dropping_a_busy_console_stops_readers_and_its_process_group() {
+        let console = console();
+        // Bound the producer even if the cleanup under test regresses. The
+        // stdout reader is busy while the stderr reader has no data at all.
+        console.write("yes | head -n 1000000; sleep 30");
+        wait_until(&console, |blocks| {
+            blocks.first().is_some_and(|block| {
+                block.running && block.output.first().is_some_and(|line| line == "y")
+            })
+        });
+        let state = Arc::downgrade(&console.state);
+        let group = console.child.id() as i32;
+        // A directly waitable member of the shell group cannot be stopped by
+        // closing its pipes. It must receive the group signal, not just EOF.
+        let mut member = Command::new("sleep")
+            .arg("30")
+            .process_group(group)
+            .spawn()
+            .unwrap();
+        let closer = thread::spawn(move || drop(console));
+        let status = try_until(|| {
+            if closer.is_finished() {
+                member.try_wait().ok().flatten()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            if matches!(member.try_wait(), Ok(None)) {
+                // SAFETY: the live sleep child still belongs to our private group.
+                unsafe { killpg(group, SIGKILL) };
+            }
+            let _ = member.kill();
+            let _ = member.wait();
+            panic!("terminal shutdown did not finish or left its process group running");
+        });
+        closer.join().unwrap();
+        assert_eq!(status.signal(), Some(SIGKILL));
+        assert!(
+            state.upgrade().is_none(),
+            "a reader still owns terminal state"
+        );
+    }
+
+    #[test]
+    fn padded_clear_is_a_command_only_at_the_prompt() {
+        let console = console();
+        for line in [
+            "echo before",
+            " \tclear  ",
+            "IFS= read -r word",
+            "  clear  ",
+            "echo \"<$word>\"",
+            "cat <<EOF",
+            "\tclear ",
+            "EOF",
+        ] {
+            console.write(line);
+        }
+        let blocks = wait_for(&console, |blocks| {
+            blocks
+                .first()
+                .is_some_and(|block| block.command == "cat <<EOF")
+        });
+        assert_eq!(blocks.len(), 3);
+        assert_eq!(blocks[1].output, ["<  clear  >"]);
+        assert_eq!(blocks[0].output, ["\tclear "]);
+        assert_eq!(console.output(), ["<  clear  >", "\tclear "]);
+    }
+
+    #[test]
     fn read_receives_raw_data_instead_of_an_injected_command() {
         let console = console();
         console.write("read answer");
@@ -1178,7 +1430,8 @@ mod tests {
     #[test]
     fn exit_stops_the_console_and_rejects_further_input() {
         let console = console();
-        console.write("exit 7");
+        // The background child keeps the sockets open, so EOF cannot signal exit.
+        console.write("sleep 30 & exit 7");
         let blocks = wait_for(&console, |blocks| !console.is_alive() && blocks.len() == 1);
         assert_eq!(blocks[0].exit_code, Some(7));
         console.write("echo should_not_run");
