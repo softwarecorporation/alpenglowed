@@ -1,9 +1,15 @@
 extern crate crepuscularity_gpui as gpui;
 
+#[allow(dead_code)]
+mod browser;
+#[allow(dead_code)]
+mod components;
 #[cfg(feature = "compositor")]
 mod compositor;
 mod config;
 mod de;
+#[allow(dead_code)]
+mod icons;
 mod layout;
 mod notifications;
 mod plugin;
@@ -11,13 +17,16 @@ mod role;
 mod runner;
 mod session;
 mod shell;
+#[allow(dead_code)]
+mod status_item;
+#[allow(dead_code)]
 mod terminal;
 
 use crepuscularity_core::context::{TemplateContext, TemplateValue};
 use crepuscularity_gpui::prelude::*;
 use crepuscularity_gpui::{
-    actions, font, size, AnyWindowHandle, Div, EventEmitter, Font, KeyBinding, KeyDownEvent,
-    Modifiers, Pixels, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
+    actions, font, size, AnyWindowHandle, Div, EventEmitter, FocusHandle, Font, KeyBinding,
+    KeyDownEvent, Pixels, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind,
     WindowOptions,
 };
 use crepuscularity_web::render_component_file_to_html;
@@ -37,14 +46,26 @@ fn ui_font() -> Font {
 
 const ACCENT: u32 = 0x33ccff;
 const ACCENT_DIM: u32 = 0x123142;
-const SURFACE: u32 = 0x080b10;
-const SURFACE_2: u32 = 0x0d1118;
-const SURFACE_3: u32 = 0x111722;
-const BORDER: u32 = 0x23313d;
-const BORDER_SOFT: u32 = 0x18222c;
-const TEXT: u32 = 0xe6e9ef;
-const TEXT_DIM: u32 = 0x9aa3b2;
-const TEXT_FAINT: u32 = 0x6b7384;
+const SURFACE: u32 = 0x161618;
+const SURFACE_2: u32 = 0x1e1e22;
+const SURFACE_3: u32 = 0x28282d;
+const BORDER: u32 = 0x38383f;
+const BORDER_SOFT: u32 = 0x26262b;
+const TEXT: u32 = 0xffffff;
+const TEXT_DIM: u32 = 0x9a9aa0;
+const TEXT_FAINT: u32 = 0x68686e;
+
+// Palette Theme Tokens (white alpha ramp over dark scrim)
+const TC_SCRIM: u32 = 0x161618;
+const TC_PANEL_STROKE: u32 = 0x26262b;
+const TC_GLASS_BG: u32 = 0x242429; // controlSurface / glass capsule
+const TC_BORDER: u32 = 0x3e3e46; // white 0.20 outline border
+const TC_CARD_FILL: u32 = 0x1f1f24; // white 0.05 surface fill
+const TC_CARD_STROKE: u32 = 0x2b2b31; // white 0.10 separator / hairline
+const TC_ICON_SURFACE: u32 = 0x28282f; // white 0.09 flat symbol tile
+const TC_TEXT_PRIMARY: u32 = 0xffffff; // white 1.00
+const TC_TEXT_SECONDARY: u32 = 0x9a9aa0; // white 0.60
+const TC_TEXT_TERTIARY: u32 = 0x68686e; // white 0.40
 use std::process::Command;
 
 const SHELL_CREPUS: &str = include_str!("views/shell.crepus");
@@ -56,6 +77,7 @@ actions!(
         FocusBar,
         DefocusBar,
         Confirm,
+        ToggleActionsMenu,
         SplitRow,
         SplitColumn,
         FlipAxis,
@@ -96,6 +118,563 @@ actions!(
     ]
 );
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Main,
+    WindowControls,
+    Browser,
+    Terminal,
+    ClipboardHistory,
+    FileSearch,
+}
+
+impl ViewMode {
+    pub fn in_submenu(self) -> bool {
+        !matches!(self, Self::Main)
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Main => "Launcher",
+            Self::WindowControls => "Window Management",
+            Self::Browser => "Quicklinks",
+            Self::Terminal => "Terminal",
+            Self::ClipboardHistory => "Clipboard History",
+            Self::FileSearch => "Search Files",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RowOffsets {
+    pub has_terminal: bool,
+    pub has_macro: bool,
+    pub has_url: bool,
+    pub has_calc: bool,
+    pub has_win: bool,
+    pub has_help: bool,
+}
+
+fn is_quicklink(command: &plugin::BrowserCommand) -> bool {
+    use plugin::BrowserCommand;
+    // The launcher can open a URL, but it doesn't own a browser window's tabs or page.
+    matches!(
+        command,
+        BrowserCommand::Navigate(_)
+            | BrowserCommand::Search { .. }
+            | BrowserCommand::NewTab
+            | BrowserCommand::Share
+    )
+}
+
+impl RowOffsets {
+    pub fn compute(query: &str, view_mode: ViewMode, extras: bool) -> Self {
+        let trimmed = query.trim();
+        if !matches!(view_mode, ViewMode::Main) {
+            return Self::default();
+        }
+        let has_terminal = trimmed.starts_with('>') || trimmed.starts_with("! ");
+        if has_terminal {
+            return Self {
+                has_terminal: true,
+                ..Self::default()
+            };
+        }
+        let has_macro = plugin::resolve_text_macro(trimmed).is_some();
+        let has_url = !has_macro
+            && extras
+            && plugin::parse_browser_command(trimmed)
+                .as_ref()
+                .is_some_and(is_quicklink);
+        let has_calc = plugin::evaluate_calculator(trimmed).is_some();
+        let lower = trimmed.to_lowercase();
+        let has_win = !trimmed.is_empty()
+            && (lower.contains("niri")
+                || lower.contains("room")
+                || lower.contains("column")
+                || lower.contains("strip")
+                || lower.contains("mode")
+                || lower.contains("window")
+                || lower.contains("tile")
+                || lower.contains("float"));
+        let has_help = plugin::help_answer_for(trimmed).is_some();
+        Self {
+            has_terminal: false,
+            has_macro,
+            has_url,
+            has_calc,
+            has_win,
+            has_help,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct QueryHistory {
+    entries: Vec<String>,
+    cursor: Option<usize>,
+    saved_prefix: String,
+}
+
+impl QueryHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&mut self, query: &str) {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.entries.retain(|q| q != trimmed);
+        self.entries.insert(0, trimmed.to_string());
+        if self.entries.len() > 64 {
+            self.entries.truncate(64);
+        }
+        self.cursor = None;
+    }
+
+    pub fn reset_cursor(&mut self) {
+        self.cursor = None;
+    }
+
+    pub fn navigate_up(&mut self, current_query: &str) -> Option<String> {
+        let start = match self.cursor {
+            None => {
+                self.saved_prefix = current_query.to_string();
+                0
+            }
+            Some(idx) => idx + 1,
+        };
+        let prefix = self.saved_prefix.as_str();
+        for (idx, entry) in self.entries.iter().enumerate().skip(start) {
+            if prefix.is_empty() || entry.starts_with(prefix) {
+                self.cursor = Some(idx);
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
+    pub fn navigate_down(&mut self) -> Option<String> {
+        let current = self.cursor?;
+        if current == 0 {
+            self.cursor = None;
+            return Some(self.saved_prefix.clone());
+        }
+        let prefix = self.saved_prefix.as_str();
+        for idx in (0..current).rev() {
+            if let Some(entry) = self.entries.get(idx) {
+                if prefix.is_empty() || entry.starts_with(prefix) {
+                    self.cursor = Some(idx);
+                    return Some(entry.clone());
+                }
+            }
+        }
+        self.cursor = None;
+        Some(self.saved_prefix.clone())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemAction {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub keycaps: Vec<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoverBadge {
+    Terminal,
+    Url,
+    Calc,
+    Window,
+    Help,
+    Submenu,
+    Command,
+}
+
+impl RoverBadge {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Terminal => Some("$"),
+            Self::Url => Some("URL"),
+            Self::Calc => Some("="),
+            Self::Window => Some("WIN"),
+            Self::Help => Some("?"),
+            Self::Submenu => Some("›"),
+            Self::Command => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoverPillAction {
+    Plugin {
+        action: PluginAction,
+        result_index: Option<usize>,
+    },
+    Copy(String),
+    EnterSubmenu(ViewMode),
+    Browser(plugin::BrowserCommand),
+    RunInlineTerminal(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoverPill {
+    pub badge: RoverBadge,
+    pub title: String,
+    pub subtitle: String,
+    pub section: &'static str,
+    pub kind_label: &'static str,
+    pub icon_glyph: &'static str,
+    pub icon_bg: u32,
+    pub running: bool,
+    pub keycaps: Vec<&'static str>,
+    pub action: RoverPillAction,
+}
+
+impl RoverPill {
+    fn result_index(&self) -> Option<usize> {
+        match self.action {
+            RoverPillAction::Plugin { result_index, .. } => result_index,
+            _ => None,
+        }
+    }
+
+    fn selected_result(pills: &[Self], runner: &Runner) -> Option<usize> {
+        pills
+            .iter()
+            .position(|pill| pill.result_index() == Some(runner.selected))
+    }
+
+    fn snippet(title: String, bang: &str, expanded: String) -> Self {
+        Self {
+            badge: RoverBadge::Command,
+            title,
+            subtitle: format!("{bang}  {}", expanded.replace('\n', " ")),
+            section: "Snippets",
+            kind_label: "Snippet",
+            icon_glyph: "{}",
+            icon_bg: TC_ICON_SURFACE,
+            running: false,
+            keycaps: Vec::new(),
+            action: RoverPillAction::Copy(expanded),
+        }
+    }
+
+    fn browser(
+        title: &str,
+        subtitle: String,
+        icon_glyph: &'static str,
+        icon_bg: u32,
+        keycaps: Vec<&'static str>,
+        command: plugin::BrowserCommand,
+    ) -> Self {
+        Self {
+            badge: RoverBadge::Url,
+            title: title.to_string(),
+            subtitle,
+            section: "Quicklinks",
+            kind_label: "Quicklink",
+            icon_glyph,
+            icon_bg,
+            running: false,
+            keycaps,
+            action: RoverPillAction::Browser(command),
+        }
+    }
+
+    pub fn primary_verb(&self) -> &'static str {
+        if let RoverPillAction::Browser(command) = &self.action {
+            return match command {
+                plugin::BrowserCommand::Share => "Copy Address",
+                plugin::BrowserCommand::Search { .. } => "Search",
+                plugin::BrowserCommand::Navigate(_) => "Open in Browser",
+                plugin::BrowserCommand::NewTab => "New Tab",
+                _ => "Run Command",
+            };
+        }
+        match self.kind_label {
+            "Application" => "Open Application",
+            "Snippet" => "Copy Snippet",
+            "Quicklink" => "Open in Browser",
+            "Calculator" => "Copy Answer",
+            _ if matches!(
+                self.action,
+                RoverPillAction::Plugin {
+                    action: PluginAction::Copy { .. },
+                    ..
+                }
+            ) =>
+            {
+                "Copy"
+            }
+            _ => "Open Command",
+        }
+    }
+}
+
+fn clean_display_title(raw: &str) -> String {
+    let trimmed = raw
+        .strip_prefix("Window: ")
+        .or_else(|| raw.strip_prefix("Niri: "))
+        .or_else(|| raw.strip_prefix("Room: "))
+        .or_else(|| raw.strip_prefix("Quicklink: "))
+        .or_else(|| raw.strip_prefix("Snippet: "))
+        .unwrap_or(raw);
+    match trimmed {
+        "Switch / Cycle Layout" => "Switch Room".to_string(),
+        "Niri strip windows" => "Column Strip Layout".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn classify_plugin_row(
+    title: &str,
+    action: &PluginAction,
+    active_mode: WindowMode,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    u32,
+    bool,
+    Vec<&'static str>,
+) {
+    match action {
+        PluginAction::Layout { action: act } => match act {
+            layout::LayoutAction::CycleRoomLayout => (
+                "Favorites",
+                "Window",
+                "⊞",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+            layout::LayoutAction::EnterRoomFocus
+            | layout::LayoutAction::EnterRoomStack
+            | layout::LayoutAction::EnterRoomColumns
+            | layout::LayoutAction::EnterRoomGrid => (
+                "Commands",
+                "Window",
+                "⊞",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+            layout::LayoutAction::CycleColumnWidth => (
+                "Favorites",
+                "Window",
+                "↔",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "R"],
+            ),
+            layout::LayoutAction::FocusColumnLeft => (
+                "Commands",
+                "Window",
+                "←",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "H"],
+            ),
+            layout::LayoutAction::FocusColumnRight => (
+                "Commands",
+                "Window",
+                "→",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "L"],
+            ),
+            layout::LayoutAction::SnapLeftHalf => (
+                "Favorites",
+                "Window",
+                "◧",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "Alt", "←"],
+            ),
+            layout::LayoutAction::SnapRightHalf => (
+                "Favorites",
+                "Window",
+                "◨",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "Alt", "→"],
+            ),
+            layout::LayoutAction::SnapTopHalf => (
+                "Commands",
+                "Window",
+                "⬒",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+            layout::LayoutAction::SnapBottomHalf => (
+                "Commands",
+                "Window",
+                "⬓",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+            layout::LayoutAction::Maximize => (
+                "Favorites",
+                "Window",
+                "⤢",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "↑"],
+            ),
+            layout::LayoutAction::AlmostMaximize => (
+                "Commands",
+                "Window",
+                "▣",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+            layout::LayoutAction::ReasonableSize => (
+                "Commands",
+                "Window",
+                "⊡",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+            layout::LayoutAction::Restore => (
+                "Commands",
+                "Window",
+                "↺",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "↓"],
+            ),
+            layout::LayoutAction::CenterFocused => (
+                "Commands",
+                "Window",
+                "⌖",
+                TC_ICON_SURFACE,
+                false,
+                vec!["Super", "Alt", "C"],
+            ),
+            _ => (
+                "Commands",
+                "Window",
+                "⊞",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+        },
+        PluginAction::SetWindowMode { mode } => {
+            let is_active = *mode == active_mode;
+            (
+                "Commands",
+                "Window",
+                "▥",
+                TC_ICON_SURFACE,
+                is_active,
+                Vec::new(),
+            )
+        }
+        PluginAction::CycleWindowMode => (
+            "Commands",
+            "Window",
+            "↻",
+            TC_ICON_SURFACE,
+            false,
+            Vec::new(),
+        ),
+        PluginAction::FocusWindow { .. } => {
+            ("Commands", "Window", "▣", TC_ICON_SURFACE, true, Vec::new())
+        }
+        PluginAction::Desktop { action: de_act } => match de_act {
+            de::DesktopAction::Terminal => (
+                "Applications",
+                "Application",
+                ">_",
+                0x1f2937,
+                true,
+                Vec::new(),
+            ),
+            de::DesktopAction::Files => (
+                "Applications",
+                "Application",
+                "📁",
+                0x2563eb,
+                false,
+                Vec::new(),
+            ),
+            de::DesktopAction::Apps => (
+                "Applications",
+                "Application",
+                "✦",
+                0x7c3aed,
+                true,
+                Vec::new(),
+            ),
+            _ => (
+                "Commands",
+                "Command",
+                "⚙",
+                TC_ICON_SURFACE,
+                false,
+                Vec::new(),
+            ),
+        },
+        PluginAction::Launch { .. } => (
+            "Applications",
+            "Application",
+            "◆",
+            0x3b82f6,
+            true,
+            Vec::new(),
+        ),
+        PluginAction::Copy { .. } | PluginAction::Shell { .. } => {
+            if title.starts_with('=') {
+                ("Results", "Calculator", "=", 0xf59e0b, false, Vec::new())
+            } else if title.starts_with("Snippet:") {
+                (
+                    "Snippets",
+                    "Snippet",
+                    "{}",
+                    TC_ICON_SURFACE,
+                    false,
+                    Vec::new(),
+                )
+            } else if title.starts_with("Quicklink:") || title.starts_with("Search ") {
+                (
+                    "Quicklinks",
+                    "Quicklink",
+                    "🔗",
+                    TC_ICON_SURFACE,
+                    false,
+                    Vec::new(),
+                )
+            } else {
+                (
+                    "Commands",
+                    "Command",
+                    ">_",
+                    TC_ICON_SURFACE,
+                    false,
+                    Vec::new(),
+                )
+            }
+        }
+        _ => (
+            "Commands",
+            "Command",
+            "⌘",
+            TC_ICON_SURFACE,
+            false,
+            Vec::new(),
+        ),
+    }
+}
+
 #[derive(Clone)]
 struct UiOptions {
     status_bar: bool,
@@ -105,6 +684,50 @@ struct UiOptions {
     mode: WindowMode,
     demo_layout: bool,
     role: role::SessionRole,
+    initial_view_mode: ViewMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BarCategory {
+    All,
+    Windows,
+    Modes,
+    System,
+    Clipboard,
+    Notes,
+    Terminal,
+}
+
+impl BarCategory {
+    fn all() -> &'static [Self] {
+        &[
+            Self::All,
+            Self::Windows,
+            Self::Modes,
+            Self::System,
+            Self::Clipboard,
+            Self::Notes,
+            Self::Terminal,
+        ]
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Windows => "Windows",
+            Self::Modes => "Modes",
+            Self::System => "System",
+            Self::Clipboard => "Clipboard",
+            Self::Notes => "Notes",
+            Self::Terminal => "Terminal",
+        }
+    }
+
+    fn next(self) -> Self {
+        let all = Self::all();
+        let idx = all.iter().position(|c| *c == self).unwrap_or(0);
+        all[(idx + 1) % all.len()]
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -123,10 +746,19 @@ struct DesktopModel {
     session_control: bool,
     launcher: Option<AnyWindowHandle>,
     settings: Option<AnyWindowHandle>,
+    active_category: BarCategory,
+    view_mode: ViewMode,
+    offsets: RowOffsets,
+    pills: Vec<RoverPill>,
+    selected_pill: usize,
+    show_actions: bool,
+    show_app_menu: bool,
+    selected_action: usize,
+    history: QueryHistory,
+    browser: plugin::BrowserTransportState,
+    browser_engine: browser::BrowserEngineStatus,
     notifications: notifications::NotificationState,
     terminal: Option<terminal::TerminalConsole>,
-    terminal_open: bool,
-    terminal_input: String,
     role: role::SessionRole,
     #[cfg(feature = "compositor")]
     compositor_events: Option<std::sync::mpsc::Receiver<compositor::CompositorEvent>>,
@@ -147,6 +779,7 @@ struct ExternalBarState {
 impl DesktopModel {
     fn new(
         options: UiOptions,
+        cx: &mut Context<Self>,
         #[cfg(feature = "compositor")] compositor_rx: Option<
             std::sync::mpsc::Receiver<compositor::CompositorEvent>,
         >,
@@ -154,8 +787,8 @@ impl DesktopModel {
             std::sync::mpsc::Sender<compositor::CompositorCommand>,
         >,
     ) -> Self {
-        let mut notifications = notifications::NotificationState::new();
-        notifications.start();
+        let mut browser = plugin::BrowserTransportState::new();
+        let _ = browser.execute(plugin::BrowserCommand::Navigate("https://docs.rs".into()));
         let mut desktop = Self {
             query: options.initial_query,
             mode: options.mode,
@@ -173,29 +806,106 @@ impl DesktopModel {
             },
             status_bar: options.status_bar,
             external_polybar: options.external_polybar,
-            last_action: "Ready: desktop active".to_string(),
+            last_action: "Ready: Alpenglow Wayland Desktop".to_string(),
             runner: Runner::with_role(options.role),
             session_control: std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some(),
             role: options.role,
             launcher: None,
             settings: None,
-            notifications,
+            active_category: BarCategory::All,
+            view_mode: ViewMode::Main,
+            offsets: RowOffsets::default(),
+            pills: Vec::new(),
+            selected_pill: 0,
+            show_actions: matches!(
+                std::env::var("ALPENGLOWED_SHOW_ACTIONS").as_deref(),
+                Ok("1" | "true")
+            ),
+            show_app_menu: matches!(
+                std::env::var("ALPENGLOWED_SHOW_APP_MENU").as_deref(),
+                Ok("1" | "true")
+            ),
+            selected_action: 0,
+            history: QueryHistory::new(),
+            browser,
+            browser_engine: browser::detect_browser_engine(),
+            notifications: notifications::NotificationState::new(),
             terminal: None,
-            terminal_open: false,
-            terminal_input: String::new(),
             #[cfg(feature = "compositor")]
             compositor_events: compositor_rx,
             #[cfg(feature = "compositor")]
             compositor_surfaces: std::collections::HashMap::new(),
         };
-        desktop.runner.query = desktop.query.clone();
+        desktop.prepare_view(options.initial_view_mode, cx);
         desktop.refresh_runner();
         desktop
     }
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
-        self.query = query.clone();
-        self.runner.query = query;
+        self.query = query;
+        self.history.reset_cursor();
+        self.refresh_runner();
+        self.changed(cx);
+    }
+
+    fn prepare_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.view_mode = mode;
+        if mode == ViewMode::Terminal && self.terminal.is_none() {
+            self.terminal = terminal::TerminalConsole::spawn();
+            if let Some(term) = &self.terminal {
+                term.on_change(cx, |desktop, cx| {
+                    if desktop
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|term| !term.is_alive())
+                    {
+                        if desktop.view_mode == ViewMode::Terminal {
+                            desktop.close_terminal(cx);
+                            return;
+                        }
+                        desktop.terminal = None;
+                    }
+                    cx.notify();
+                    cx.emit(DesktopEvent::Changed);
+                });
+            } else {
+                self.last_action = "Terminal: spawn failed".to_string();
+                self.view_mode = ViewMode::Main;
+            }
+        }
+        self.active_category = match self.view_mode {
+            ViewMode::WindowControls => BarCategory::Windows,
+            ViewMode::Terminal => BarCategory::Terminal,
+            ViewMode::ClipboardHistory => BarCategory::Clipboard,
+            ViewMode::Main | ViewMode::Browser | ViewMode::FileSearch => BarCategory::All,
+        };
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+        self.prepare_view(mode, cx);
+        self.show_actions = false;
+        self.show_app_menu = false;
+        self.selected_action = 0;
+        self.set_query(String::new(), cx);
+    }
+
+    fn set_category(&mut self, category: BarCategory, cx: &mut Context<Self>) {
+        let mode = match category {
+            BarCategory::Windows => ViewMode::WindowControls,
+            BarCategory::Terminal => ViewMode::Terminal,
+            BarCategory::Clipboard => ViewMode::ClipboardHistory,
+            _ => ViewMode::Main,
+        };
+        self.last_action = format!("Category: {}", category.label());
+        self.prepare_view(mode, cx);
+        if mode == ViewMode::Main {
+            self.active_category = category;
+        }
+        match category {
+            BarCategory::Notes => self.query = "note".to_string(),
+            BarCategory::Clipboard | BarCategory::Terminal => self.query.clear(),
+            _ => {}
+        }
         self.refresh_runner();
         self.changed(cx);
     }
@@ -225,13 +935,664 @@ impl DesktopModel {
     }
 
     fn refresh_runner(&mut self) {
+        let query = self.query.trim();
+        let runner_query = match self.view_mode {
+            ViewMode::ClipboardHistory if query.is_empty() => "clipboard".to_string(),
+            ViewMode::ClipboardHistory => format!("clipboard {query}"),
+            ViewMode::FileSearch if !query.starts_with('/') => format!("/{query}"),
+            ViewMode::Terminal | ViewMode::Browser => String::new(),
+            _ => self.query.clone(),
+        };
+        if self.runner.query != runner_query {
+            self.selected_pill = 0;
+            self.runner.selected = 0;
+            self.runner.query = runner_query;
+        }
         let windows = self.focus_targets();
         self.runner.update_with_windows(&windows);
+        self.rebuild_pills();
+    }
+
+    fn rebuild_pills(&mut self) {
+        let trimmed = self.query.trim();
+        self.offsets = RowOffsets::compute(trimmed, self.view_mode, self.role.extras());
+        let mut pills = Vec::new();
+
+        if trimmed.is_empty() && matches!(self.view_mode, ViewMode::Main | ViewMode::WindowControls)
+        {
+            use layout::LayoutAction;
+            let controls = self.view_mode == ViewMode::WindowControls;
+            let mut add = |title: &str, section, action| {
+                let action = PluginAction::Layout { action };
+                let (_, kind_label, icon_glyph, icon_bg, running, keycaps) =
+                    classify_plugin_row(title, &action, self.mode);
+                pills.push(RoverPill {
+                    badge: RoverBadge::Command,
+                    title: title.to_string(),
+                    subtitle: String::new(),
+                    section,
+                    kind_label,
+                    icon_glyph,
+                    icon_bg,
+                    running,
+                    keycaps,
+                    action: RoverPillAction::Plugin {
+                        action,
+                        result_index: None,
+                    },
+                });
+            };
+            add("Left Half", "Favorites", LayoutAction::SnapLeftHalf);
+            add("Right Half", "Favorites", LayoutAction::SnapRightHalf);
+            add("Maximize", "Favorites", LayoutAction::Maximize);
+            if controls {
+                add("Center", "Window Management", LayoutAction::CenterFocused);
+                add("Restore Window", "Window Management", LayoutAction::Restore);
+                add(
+                    "Switch Room",
+                    "Window Management",
+                    LayoutAction::CycleRoomLayout,
+                );
+                add(
+                    "Cycle Column Width",
+                    "Window Management",
+                    LayoutAction::CycleColumnWidth,
+                );
+                add(
+                    "Focus Left Column",
+                    "Window Management",
+                    LayoutAction::FocusColumnLeft,
+                );
+                self.pills = pills;
+                self.selected_pill = 0;
+                return;
+            }
+            add("Switch Room", "Favorites", LayoutAction::CycleRoomLayout);
+        }
+
+        if self.view_mode == ViewMode::Browser {
+            use plugin::BrowserCommand;
+            let command = plugin::parse_browser_command(trimmed).unwrap_or_else(|| {
+                if trimmed.is_empty() {
+                    BrowserCommand::Navigate(self.browser.active_url().to_string())
+                } else {
+                    BrowserCommand::Search {
+                        engine_name: "duckduckgo".into(),
+                        query: trimmed.to_string(),
+                    }
+                }
+            });
+            if !is_quicklink(&command) {
+                self.pills.clear();
+                self.selected_pill = 0;
+                return;
+            }
+            let (title, detail) = match &command {
+                BrowserCommand::Navigate(url) => ("Open in Alpenglow Browser", url.clone()),
+                BrowserCommand::Search { engine_name, query } => (
+                    "Open in Alpenglow Browser",
+                    plugin::browser_search_url(engine_name, query),
+                ),
+                BrowserCommand::Share => ("Copy Address", self.browser.active_url().to_string()),
+                _ => (
+                    "Browser Command",
+                    plugin::browser_hint_for(trimmed).unwrap_or_default(),
+                ),
+            };
+            pills.push(RoverPill::browser(
+                title,
+                detail,
+                "globe",
+                0x60a5fa,
+                vec!["↵"],
+                command,
+            ));
+            for (title, engine, bang, icon, color) in [
+                (
+                    "Search DuckDuckGo",
+                    "duckduckgo",
+                    "!ddg",
+                    "magnifyingglass",
+                    0x34d399,
+                ),
+                (
+                    "Search GitHub",
+                    "github",
+                    "!gh",
+                    "doc.text.magnifyingglass",
+                    0xa78bfa,
+                ),
+                ("Search Docs.rs", "docs.rs", "!rs", "doc.on.doc", 0xf59e0b),
+            ] {
+                pills.push(RoverPill::browser(
+                    title,
+                    trimmed.to_string(),
+                    icon,
+                    color,
+                    vec![bang],
+                    BrowserCommand::Search {
+                        engine_name: engine.to_string(),
+                        query: trimmed.to_string(),
+                    },
+                ));
+            }
+            pills.push(RoverPill::browser(
+                "New Tab",
+                "Open a blank page".into(),
+                "plus",
+                0x94a3b8,
+                vec![],
+                BrowserCommand::NewTab,
+            ));
+            if !matches!(
+                pills[0].action,
+                RoverPillAction::Browser(BrowserCommand::Share)
+            ) {
+                pills.push(RoverPill::browser(
+                    "Copy Address",
+                    self.browser.active_url().to_string(),
+                    "doc.on.doc",
+                    0x94a3b8,
+                    vec![],
+                    BrowserCommand::Share,
+                ));
+            }
+            self.pills = pills;
+            self.selected_pill = 0;
+            return;
+        }
+
+        if self.offsets.has_terminal {
+            let cmd = trimmed
+                .strip_prefix(">'")
+                .or_else(|| trimmed.strip_prefix('>'))
+                .or_else(|| trimmed.strip_prefix("! "))
+                .map(str::trim)
+                .unwrap_or("");
+            let display_cmd = if cmd.is_empty() {
+                "Run Shell Command".to_string()
+            } else {
+                cmd.to_string()
+            };
+            pills.push(RoverPill {
+                badge: RoverBadge::Terminal,
+                title: display_cmd,
+                subtitle: String::new(),
+                section: "Results",
+                kind_label: "Command",
+                icon_glyph: ">_",
+                icon_bg: TC_ICON_SURFACE,
+                running: false,
+                keycaps: Vec::new(),
+                action: RoverPillAction::RunInlineTerminal(cmd.to_string()),
+            });
+            self.pills = pills;
+            self.selected_pill = 0;
+            return;
+        }
+
+        if self.offsets.has_macro {
+            if let Some((name, bang, expanded)) = plugin::resolve_text_macro(trimmed) {
+                pills.push(RoverPill::snippet(name, &bang, expanded));
+            }
+        } else if self.view_mode == ViewMode::Main && trimmed.starts_with(['!', ';']) {
+            let prefix = trimmed.trim_start_matches(['!', ';']).to_lowercase();
+            for m in plugin::TEXT_MACROS {
+                let key = m.bang.trim_start_matches('!');
+                if prefix.is_empty()
+                    || key.starts_with(&prefix)
+                    || m.name.to_lowercase().contains(&prefix)
+                {
+                    let expanded = plugin::expand_macro_template(m.template, "");
+                    pills.push(RoverPill::snippet(m.name.to_string(), m.bang, expanded));
+                }
+            }
+            let bang_rows: &[(&str, &str, &str)] = &[
+                ("Search Google", "!g", "https://www.google.com"),
+                ("Search DuckDuckGo", "!ddg", "https://duckduckgo.com"),
+                ("Search GitHub", "!gh", "https://github.com"),
+                ("Search Rust Docs", "!rs", "https://docs.rs"),
+                ("Search Crates", "!crates", "https://crates.io"),
+                ("Search Wikipedia", "!wiki", "https://en.wikipedia.org"),
+                ("Search YouTube", "!yt", "https://www.youtube.com"),
+                ("Search Arch Wiki", "!arch", "https://wiki.archlinux.org"),
+            ];
+            for (title, bang, url) in bang_rows {
+                let key = bang.trim_start_matches('!');
+                if prefix.is_empty() || key.starts_with(&prefix) {
+                    pills.push(RoverPill {
+                        badge: RoverBadge::Url,
+                        title: (*title).to_string(),
+                        subtitle: (*bang).to_string(),
+                        section: "Quicklinks",
+                        kind_label: "Quicklink",
+                        icon_glyph: "🔗",
+                        icon_bg: TC_ICON_SURFACE,
+                        running: false,
+                        keycaps: Vec::new(),
+                        action: RoverPillAction::Browser(plugin::BrowserCommand::Navigate(
+                            (*url).to_string(),
+                        )),
+                    });
+                }
+            }
+            if !pills.is_empty() && !self.offsets.has_url {
+                self.pills = pills;
+                self.selected_pill = 0;
+                return;
+            }
+        }
+
+        if self.offsets.has_url {
+            if let Some(cmd) = plugin::parse_browser_command(trimmed) {
+                let (title, subtitle) = match &cmd {
+                    plugin::BrowserCommand::Navigate(url) => {
+                        ("Open in Browser".to_string(), url.clone())
+                    }
+                    plugin::BrowserCommand::Search { engine_name, query } => {
+                        (format!("Search {engine_name}"), query.clone())
+                    }
+                    plugin::BrowserCommand::Share => (
+                        "Copy Address".to_string(),
+                        self.browser.active_url().to_string(),
+                    ),
+                    _ => (
+                        "Browser Command".to_string(),
+                        plugin::browser_hint_for(trimmed).unwrap_or_default(),
+                    ),
+                };
+                pills.push(RoverPill::browser(
+                    &title,
+                    subtitle,
+                    "🔗",
+                    TC_ICON_SURFACE,
+                    vec![],
+                    cmd,
+                ));
+            }
+        }
+
+        if self.offsets.has_calc {
+            if let Some(eval) = plugin::evaluate_calculator(trimmed) {
+                pills.push(RoverPill {
+                    badge: RoverBadge::Calc,
+                    title: eval.clone(),
+                    subtitle: trimmed.to_string(),
+                    section: "Calculator",
+                    kind_label: "Calculator",
+                    icon_glyph: "=",
+                    icon_bg: TC_ICON_SURFACE,
+                    running: false,
+                    keycaps: Vec::new(),
+                    action: RoverPillAction::Copy(eval),
+                });
+            }
+        }
+
+        if self.offsets.has_win {
+            pills.push(RoverPill {
+                badge: RoverBadge::Window,
+                title: "Window Management".to_string(),
+                subtitle: String::new(),
+                section: "Results",
+                kind_label: "Command",
+                icon_glyph: "⊞",
+                icon_bg: TC_ICON_SURFACE,
+                running: false,
+                keycaps: Vec::new(),
+                action: RoverPillAction::EnterSubmenu(ViewMode::WindowControls),
+            });
+        }
+
+        if self.offsets.has_help {
+            if let Some((answer, subtitle)) = plugin::help_answer_for(trimmed) {
+                pills.push(RoverPill {
+                    badge: RoverBadge::Help,
+                    title: answer,
+                    subtitle,
+                    section: "Results",
+                    kind_label: "Command",
+                    icon_glyph: "?",
+                    icon_bg: TC_ICON_SURFACE,
+                    running: false,
+                    keycaps: Vec::new(),
+                    action: RoverPillAction::Plugin {
+                        action: PluginAction::None,
+                        result_index: None,
+                    },
+                });
+            }
+        }
+
+        if matches!(self.view_mode, ViewMode::Main) && trimmed.is_empty() {
+            pills.push(RoverPill {
+                badge: RoverBadge::Submenu,
+                title: "Clipboard History".to_string(),
+                subtitle: String::new(),
+                section: "Suggestions",
+                kind_label: "Command",
+                icon_glyph: "📋",
+                icon_bg: TC_ICON_SURFACE,
+                running: false,
+                keycaps: Vec::new(),
+                action: RoverPillAction::EnterSubmenu(ViewMode::ClipboardHistory),
+            });
+            if self.role.extras() {
+                pills.push(RoverPill {
+                    badge: RoverBadge::Submenu,
+                    title: "Search Quicklinks".to_string(),
+                    subtitle: String::new(),
+                    section: "Suggestions",
+                    kind_label: "Command",
+                    icon_glyph: "🔗",
+                    icon_bg: TC_ICON_SURFACE,
+                    running: false,
+                    keycaps: Vec::new(),
+                    action: RoverPillAction::EnterSubmenu(ViewMode::Browser),
+                });
+            }
+            pills.push(RoverPill {
+                badge: RoverBadge::Submenu,
+                title: "Terminal".to_string(),
+                subtitle: String::new(),
+                section: "Suggestions",
+                kind_label: "Application",
+                icon_glyph: ">_",
+                icon_bg: 0x1f2937,
+                running: true,
+                keycaps: vec!["Super", "Alt", "T"],
+                action: RoverPillAction::EnterSubmenu(ViewMode::Terminal),
+            });
+            pills.push(RoverPill {
+                badge: RoverBadge::Submenu,
+                title: "Search Files".to_string(),
+                subtitle: String::new(),
+                section: "Suggestions",
+                kind_label: "Command",
+                icon_glyph: "📁",
+                icon_bg: TC_ICON_SURFACE,
+                running: false,
+                keycaps: Vec::new(),
+                action: RoverPillAction::EnterSubmenu(ViewMode::FileSearch),
+            });
+            self.pills = pills;
+            self.selected_pill = 0;
+            return;
+        }
+
+        Self::append_results(&mut pills, &self.runner, self.mode, trimmed);
+        self.pills = pills;
+        self.select_pill(self.selected_pill);
+    }
+
+    fn append_results(pills: &mut Vec<RoverPill>, runner: &Runner, mode: WindowMode, query: &str) {
+        let requested_mode = WindowMode::from_label(query);
+        let mut exact = 0;
+        for (index, result) in runner.results.iter().enumerate() {
+            let (sec, kind_label, icon_glyph, icon_bg, running, keycaps) =
+                classify_plugin_row(&result.title, &result.action, mode);
+            let clean_title = clean_display_title(&result.title);
+            let show_sub = if result.plugin_id == "snippets"
+                || result.plugin_id == "quicklinks"
+                || result.plugin_id == "dictionary"
+            {
+                result.subtitle.clone()
+            } else {
+                String::new()
+            };
+            let pill = RoverPill {
+                badge: RoverBadge::Command,
+                title: clean_title,
+                subtitle: show_sub,
+                section: if query.is_empty() { sec } else { "Results" },
+                kind_label: if result.plugin_id == "dictionary" {
+                    "Dictionary"
+                } else if kind_label == "Window Management" || kind_label == "Room" {
+                    "Window"
+                } else {
+                    kind_label
+                },
+                icon_glyph,
+                icon_bg,
+                running,
+                keycaps,
+                action: RoverPillAction::Plugin {
+                    action: result.action.clone(),
+                    result_index: Some(index),
+                },
+            };
+            if result.title.eq_ignore_ascii_case(query)
+                || matches!(result.action, PluginAction::SetWindowMode { mode } if Some(mode) == requested_mode)
+            {
+                pills.insert(exact, pill);
+                exact += 1;
+            } else {
+                pills.push(pill);
+            }
+        }
+    }
+
+    fn select_pill(&mut self, index: usize) {
+        self.selected_pill = if index < self.pills.len() { index } else { 0 };
+        if let Some(index) = self
+            .pills
+            .get(self.selected_pill)
+            .and_then(RoverPill::result_index)
+        {
+            self.runner.select(index);
+        }
+    }
+
+    fn live_hint(&self) -> String {
+        let trimmed = self.query.trim();
+        if let Some(pill) = self.pills.get(self.selected_pill) {
+            return pill.title.clone();
+        }
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        self.mode.label().to_string()
+    }
+
+    fn menu_open(&self) -> bool {
+        self.show_actions || self.show_app_menu
+    }
+
+    fn first_visible_result(&self) -> usize {
+        self.selected_pill.saturating_sub(7)
+    }
+
+    pub fn actions_for_selected(&self) -> Vec<ItemAction> {
+        if self.show_app_menu {
+            return vec![
+                ItemAction {
+                    id: "open-windows",
+                    label: "Window Management",
+                    keycaps: Vec::new(),
+                },
+                ItemAction {
+                    id: "room-cycle",
+                    label: "Switch Room",
+                    keycaps: Vec::new(),
+                },
+                ItemAction {
+                    id: "open-browser",
+                    label: "Search Quicklinks",
+                    keycaps: Vec::new(),
+                },
+                ItemAction {
+                    id: "open-terminal",
+                    label: "Open Terminal",
+                    keycaps: vec!["Super", "Alt", "T"],
+                },
+            ];
+        }
+
+        vec![
+            ItemAction {
+                id: "execute",
+                label: "Open",
+                keycaps: vec!["↵"],
+            },
+            ItemAction {
+                id: "room-cycle",
+                label: "Switch Room",
+                keycaps: Vec::new(),
+            },
+            ItemAction {
+                id: "niri-cycle-width",
+                label: "Cycle Column Width",
+                keycaps: vec!["Super", "R"],
+            },
+            ItemAction {
+                id: "toggle-float",
+                label: "Toggle Floating",
+                keycaps: vec!["Super", "V"],
+            },
+            ItemAction {
+                id: "open-terminal",
+                label: "Open Terminal",
+                keycaps: vec!["Super", "Alt", "T"],
+            },
+        ]
+    }
+
+    fn execute_item_action(&mut self, action_id: &str, cx: &mut Context<Self>) {
+        self.show_actions = false;
+        self.show_app_menu = false;
+        self.selected_action = 0;
+        match action_id {
+            "room-cycle" => self.apply(
+                PluginAction::Layout {
+                    action: layout::LayoutAction::CycleRoomLayout,
+                },
+                cx,
+            ),
+            "mode-niri" => self.apply(
+                PluginAction::SetWindowMode {
+                    mode: WindowMode::NiriStrip,
+                },
+                cx,
+            ),
+            "mode-floating" => self.apply(
+                PluginAction::SetWindowMode {
+                    mode: WindowMode::Floating,
+                },
+                cx,
+            ),
+            "niri-cycle-width" => self.apply(
+                PluginAction::Layout {
+                    action: layout::LayoutAction::CycleColumnWidth,
+                },
+                cx,
+            ),
+            "niri-consume" => self.apply(
+                PluginAction::Layout {
+                    action: layout::LayoutAction::ConsumeWindowIntoColumn,
+                },
+                cx,
+            ),
+            "niri-expel" => self.apply(
+                PluginAction::Layout {
+                    action: layout::LayoutAction::ExpelWindowFromColumn,
+                },
+                cx,
+            ),
+            "toggle-float" => self.apply(
+                PluginAction::Layout {
+                    action: layout::LayoutAction::ToggleFloat,
+                },
+                cx,
+            ),
+            "open-windows" => self.set_view_mode(ViewMode::WindowControls, cx),
+            "open-browser" => self.set_view_mode(ViewMode::Browser, cx),
+            "open-terminal" => self.set_view_mode(ViewMode::Terminal, cx),
+            "browser-new-tab" => {
+                let _ = self.browser.execute(plugin::BrowserCommand::NewTab);
+                self.set_view_mode(ViewMode::Browser, cx);
+            }
+            "browser-bookmark" => {
+                let _ = self.browser.execute(plugin::BrowserCommand::AddBookmark);
+                self.last_action = format!("Bookmarked {}", self.browser.active_url());
+                self.changed(cx);
+            }
+            "terminal-clear" => self.apply(PluginAction::TerminalClear, cx),
+            "run-background" => {
+                if let Some(RoverPill {
+                    action: RoverPillAction::RunInlineTerminal(cmd),
+                    ..
+                }) = self.pills.get(self.selected_pill).cloned()
+                {
+                    if !cmd.is_empty() {
+                        self.apply(PluginAction::Shell { command: cmd }, cx);
+                    }
+                }
+            }
+            _ => {
+                if let Some(pill) = self.pills.get(self.selected_pill).cloned() {
+                    self.execute_pill(pill, cx);
+                }
+            }
+        }
+    }
+
+    fn execute_pill(&mut self, pill: RoverPill, cx: &mut Context<Self>) {
+        if !self.query.trim().is_empty() {
+            self.history.record(&self.query);
+        }
+        self.runner.record_recent(&pill.title);
+        match pill.action {
+            RoverPillAction::Copy(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.last_action = format!("Copied {}", pill.title);
+                self.changed(cx);
+            }
+            RoverPillAction::EnterSubmenu(mode) => {
+                self.set_view_mode(mode, cx);
+            }
+            RoverPillAction::Browser(plugin::BrowserCommand::Share) => {
+                let url = self.browser.active_url().to_string();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                self.last_action = "Copied browser address".to_string();
+                self.set_query(String::new(), cx);
+            }
+            RoverPillAction::Browser(cmd) => {
+                // A quicklink has already resolved the URL. Use the integrated window
+                // instead of also running the transport's external browser command.
+                let open = matches!(cmd, plugin::BrowserCommand::NewTab);
+                let navigation = self.browser.execute(cmd);
+                let url = self.browser.active_url().to_string();
+                self.last_action = format!("Browser: {url}");
+                self.set_view_mode(ViewMode::Browser, cx);
+                if open || navigation.is_some() {
+                    browser::open_browser_window(Some(url), cx);
+                }
+            }
+            RoverPillAction::RunInlineTerminal(cmd) => {
+                self.set_view_mode(ViewMode::Terminal, cx);
+                if !cmd.is_empty() {
+                    self.terminal_write(&cmd);
+                    self.changed(cx);
+                }
+            }
+            RoverPillAction::Plugin { action, .. } => {
+                self.apply(action, cx);
+            }
+        }
+    }
+
+    fn show_selected_result(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = RoverPill::selected_result(&self.pills, &self.runner) {
+            self.selected_pill = index;
+            self.set_action_log("Selection", self.runner.selection_label());
+            self.changed(cx);
+        }
     }
 
     fn apply(&mut self, action: PluginAction, cx: &mut Context<Self>) {
         match action {
             PluginAction::FocusWindow { id } => {
+                // Layout pane IDs are local to this shell, not Wayland client IDs.
                 self.layout.focus_window(id);
                 let focused = self.layout.focused_title().to_string();
                 self.set_action_log("Focus window", focused);
@@ -247,6 +1608,7 @@ impl DesktopModel {
                 self.mode = self.mode.next();
                 self.layout.set_window_mode(&self.mode);
                 self.set_last_action("Window mode", self.mode.label());
+                // The compositor and shell can start in different modes.
                 let _ =
                     session::dispatch(&session::SessionRequest::SetWindowMode { mode: self.mode });
             }
@@ -274,26 +1636,23 @@ impl DesktopModel {
                     },
                 );
             }
-            PluginAction::ToggleSettings => {
-                if let Some(handle) = self.settings {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    self.settings = None;
+            PluginAction::ToggleSettings
+            | PluginAction::OpenSettings
+            | PluginAction::CloseSettings => {
+                let closed = !matches!(action, PluginAction::OpenSettings)
+                    && self.settings.take().is_some_and(|handle| {
+                        handle
+                            .update(cx, |_, window, _| window.remove_window())
+                            .is_ok()
+                    });
+                if closed || matches!(action, PluginAction::CloseSettings) {
                     self.set_last_action("Settings", "closed");
                 } else {
-                    open_or_focus_settings(&cx.entity(), cx);
+                    // Opening a window reads and updates this entity after the action finishes.
+                    let desktop = cx.entity();
+                    App::defer(cx, move |cx| open_or_focus_settings(&desktop, cx));
                     self.set_last_action("Settings", "opened");
                 }
-            }
-            PluginAction::OpenSettings => {
-                open_or_focus_settings(&cx.entity(), cx);
-                self.set_last_action("Settings", "opened");
-            }
-            PluginAction::CloseSettings => {
-                if let Some(handle) = self.settings {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                    self.settings = None;
-                }
-                self.set_last_action("Settings", "closed");
             }
             PluginAction::FactoryReset => {
                 crate::config::Config::factory_reset();
@@ -303,34 +1662,42 @@ impl DesktopModel {
                 );
             }
             PluginAction::Desktop { action } => {
-                let resolved = action
-                    .resolve()
-                    .map(|command| command.display())
-                    .unwrap_or_else(|| "no command available".to_string());
-                if session::dispatch(&session::SessionRequest::DesktopAction {
+                // The compositor replies `ok` only for actions it really
+                // handles. Only retry locally if it did not handle the request.
+                let detail = match session::dispatch(&session::SessionRequest::DesktopAction {
                     action: action.clone(),
-                })
-                .is_ok()
-                {
-                    self.set_last_action(action.title(), format!("session {resolved}"));
-                } else {
-                    match de::run(&action) {
-                        de::RunResult::Spawned(command) => self.set_last_action(
-                            action.title(),
-                            format!("local {}", command.display()),
-                        ),
-                        de::RunResult::MissingCommand => {
-                            self.set_last_action(action.title(), "no command available")
+                }) {
+                    Ok(()) => "handled by compositor".to_string(),
+                    Err(session::DispatchError::Unconfirmed(reason)) => {
+                        format!("action not confirmed: {reason}")
+                    }
+                    Err(session::DispatchError::NotHandled(_)) => {
+                        let under_compositor =
+                            std::env::var_os("ALPENGLOW_SESSION_CONTROL").is_some();
+                        match de::run(&action, under_compositor) {
+                            de::RunResult::Spawned(command) => {
+                                format!("local {}", command.display())
+                            }
+                            de::RunResult::MissingCommand => "no command available".to_string(),
+                            de::RunResult::SpawnFailed(command, error) => {
+                                format!("{} failed: {error}", command.display())
+                            }
+                            de::RunResult::Unsupported(reason) => reason.to_string(),
                         }
                     }
-                }
+                };
+                self.set_last_action(action.title(), detail);
             }
             PluginAction::Launch { program } => {
                 self.set_last_action(program.clone(), "app launch");
                 let _ = Command::new(program).spawn();
             }
+            PluginAction::Copy { text } => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.last_action = "Copied to clipboard".into();
+            }
             PluginAction::Shell { command } => {
-                if self.terminal_open {
+                if self.view_mode == ViewMode::Terminal {
                     self.terminal_write(&command);
                 } else {
                     self.set_last_action("Shell", command.clone());
@@ -345,7 +1712,12 @@ impl DesktopModel {
                 self.changed(cx);
             }
             PluginAction::ToggleTerminal => {
-                self.toggle_terminal(cx);
+                if self.view_mode == ViewMode::Terminal {
+                    self.close_terminal(cx);
+                } else {
+                    self.last_action = "Terminal: opened in bar".to_string();
+                    self.set_view_mode(ViewMode::Terminal, cx);
+                }
             }
             PluginAction::TerminalWrite { line } => {
                 self.terminal_write(&line);
@@ -361,11 +1733,11 @@ impl DesktopModel {
                 } else {
                     self.runner.select_previous();
                 }
-                self.set_action_log("Selection", self.runner.selection_label());
+                return self.show_selected_result(cx);
             }
             PluginAction::SelectResult { index } => {
                 self.runner.select(index);
-                self.set_action_log("Selection", self.runner.selection_label());
+                return self.show_selected_result(cx);
             }
             PluginAction::None => {}
         }
@@ -403,7 +1775,7 @@ impl DesktopModel {
                 }
                 compositor::CompositorEvent::Closed { id } => {
                     if let Some(window_id) = self.compositor_surfaces.remove(&id) {
-                        self.layout.set_window_floating(window_id, true);
+                        self.layout.remove_window_by_id(window_id);
                         self.last_action = format!("Compositor: surface {id} closed");
                     }
                 }
@@ -416,34 +1788,16 @@ impl DesktopModel {
         self.changed(cx);
     }
 
-    fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
-        self.terminal_open = !self.terminal_open;
-        if self.terminal_open && self.terminal.is_none() {
-            self.terminal = terminal::TerminalConsole::spawn();
-            if self.terminal.is_some() {
-                self.last_action = "Terminal: opened".to_string();
-            } else {
-                self.last_action = "Terminal: spawn failed".to_string();
-                self.terminal_open = false;
-            }
-        } else if !self.terminal_open {
-            self.terminal = None;
-            self.last_action = "Terminal: closed".to_string();
-        }
-        self.changed(cx);
+    fn close_terminal(&mut self, cx: &mut Context<Self>) {
+        self.terminal = None;
+        self.last_action = "Terminal: closed".to_string();
+        self.set_view_mode(ViewMode::Main, cx);
     }
 
     fn terminal_write(&mut self, line: &str) {
         if let Some(ref term) = self.terminal {
-            let trimmed = line.trim().to_string();
-            if trimmed == "exit" || trimmed == "quit" {
-                self.terminal = None;
-                self.terminal_open = false;
-                self.last_action = "Terminal: closed".to_string();
-            } else {
-                term.write(&trimmed);
-                self.last_action = format!("$ {trimmed}");
-            }
+            term.write(line);
+            self.last_action = format!("$ {line}");
         }
     }
 }
@@ -517,11 +1871,9 @@ impl DesktopWindow {
             })
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgb(TEXT_DIM))
-                    .when(window.detail != "Ready", |label| {
-                        label.child(window.detail.clone())
-                    }),
+                    .text_size(px(14.))
+                    .text_color(rgb(TEXT))
+                    .child(window.title.clone()),
             )
             .child(
                 div()
@@ -562,63 +1914,46 @@ impl DesktopWindow {
         }
     }
 
-    fn render_floating_window(
-        desktop: &Entity<DesktopModel>,
-        window: &LayoutWindowView,
-        _index: usize,
-    ) -> Div {
+    fn render_positioned_window(desktop: &Entity<DesktopModel>, window: &LayoutWindowView) -> Div {
         div()
             .absolute()
             .top(px(window.y))
             .left(px(window.x))
             .w(px(window.width))
             .h(px(window.height))
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(12.))
-                    .bg(rgb(SURFACE_2))
-                    .p(px(4.))
-                    .child(Self::render_window(desktop, window, None)),
-            )
-    }
-
-    fn render_floating_layer(desktop: &Entity<DesktopModel>, windows: &[LayoutWindowView]) -> Div {
-        let mut layer = div()
-            .absolute()
-            .top(px(0.))
-            .left(px(0.))
-            .right(px(0.))
-            .bottom(px(0.));
-        for (index, window) in windows.iter().enumerate() {
-            layer = layer.child(Self::render_floating_window(desktop, window, index));
-        }
-        layer
+            .overflow_hidden()
+            .when(window.floating, |pane| {
+                pane.rounded(px(12.)).bg(rgb(SURFACE_2)).p(px(4.))
+            })
+            .child(Self::render_window(desktop, window, None))
     }
 
     fn render_workspace(
         desktop: &Entity<DesktopModel>,
-        layout: &LayoutView,
+        layout: &LayoutState,
         mode: &WindowMode,
-        cx: &App,
     ) -> Div {
+        let mut root = div().relative().size_full();
         if matches!(mode, WindowMode::Monocle) {
-            if let Some(window) = desktop.read(cx).layout.focused_window() {
-                return div()
-                    .size_full()
-                    .child(Self::render_window(desktop, &window, None));
+            if let Some(window) = layout.focused_window() {
+                return root.child(Self::render_window(desktop, &window, None));
             }
         }
-        let tiled = layout.tiled();
-        let floating = layout.floating_windows();
-        let mut root = div().size_full();
-        if let Some(tiled) = tiled {
-            root = root.child(Self::render_layout(desktop, &tiled));
-        }
-        if !floating.is_empty() {
-            root = root.child(Self::render_floating_layer(desktop, &floating));
-        }
-        root
+        let positioned = if matches!(mode, WindowMode::NiriStrip) {
+            root = root.overflow_hidden();
+            layout.compute_geometries(mode)
+        } else {
+            let view = layout.view();
+            if let Some(tiled) = view.tiled() {
+                root = root.child(Self::render_layout(desktop, &tiled));
+            }
+            view.floating_windows()
+        };
+        root.children(
+            positioned
+                .iter()
+                .map(|window| Self::render_positioned_window(desktop, window)),
+        )
     }
 
     fn render_status_bar(desktop: &DesktopModel) -> Div {
@@ -863,6 +2198,7 @@ fn shell_status_row_component(mode: &str, layout: &str, focused: &str) -> Vec<St
         .unwrap_or_else(|_| vec![mode.to_string(), layout.to_string(), focused.to_string()])
 }
 
+#[derive(Clone)]
 struct TopBarMetrics {
     clock: String,
     date: String,
@@ -876,7 +2212,22 @@ struct TopBarMetrics {
 
 impl TopBarMetrics {
     fn detect(desktop: &DesktopModel) -> Self {
-        Self {
+        use std::sync::{Mutex, OnceLock};
+        use std::time::{Duration, Instant};
+
+        static METRICS_CACHE: OnceLock<Mutex<Option<(Instant, TopBarMetrics)>>> = OnceLock::new();
+        let cache = METRICS_CACHE.get_or_init(|| Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((when, ref cached)) = *guard {
+                if when.elapsed() < Duration::from_secs(2) {
+                    let mut out = cached.clone();
+                    out.backend = top_bar_backend(desktop);
+                    return out;
+                }
+            }
+        }
+
+        let fresh = Self {
             clock: date_value("+%H:%M").unwrap_or_else(|| "--:--".to_string()),
             date: date_value("+%a %b %e").unwrap_or_else(|| "date unavailable".to_string()),
             battery: battery_value().unwrap_or_else(|| "battery unavailable".to_string()),
@@ -893,7 +2244,11 @@ impl TopBarMetrics {
             load: cpu_value().unwrap_or_else(|| "cpu unavailable".to_string()),
             memory: memory_value().unwrap_or_else(|| "memory unavailable".to_string()),
             backend: top_bar_backend(desktop),
+        };
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((Instant::now(), fresh.clone()));
         }
+        fresh
     }
 }
 
@@ -926,27 +2281,47 @@ fn battery_value() -> Option<String> {
     None
 }
 
+/// Cached temperature for the status pills. This runs on the UI thread, so it
+/// never touches the network itself: a stale cache starts one background
+/// `curl` (capped at 3 s) and returns whatever is cached meanwhile.
 #[cfg(feature = "full")]
 fn temp_value() -> Option<String> {
+    cached_temperature(|| {
+        Command::new("curl")
+            .args(["-fsS", "--max-time", "3", "https://wttr.in/?format=%t"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default()
+    })
+}
+
+#[cfg(feature = "full")]
+fn cached_temperature(fetch: impl FnOnce() -> String + Send + 'static) -> Option<String> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static CACHE: std::sync::OnceLock<Mutex<(Instant, String)>> = std::sync::OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new((Instant::now(), String::new())));
-    let mut guard = cache.lock().ok()?;
-    if guard.0.elapsed() < Duration::from_secs(300) {
-        return Some(guard.1.clone()).filter(|s| !s.is_empty());
+    static CACHE: Mutex<Option<(Instant, String)>> = Mutex::new(None);
+    static REFRESHING: AtomicBool = AtomicBool::new(false);
+
+    let cached = CACHE.lock().ok()?.clone();
+    let stale = cached
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(300));
+    if stale && !REFRESHING.swap(true, Ordering::AcqRel) {
+        std::thread::spawn(move || {
+            let temp = fetch();
+            // A failed fetch is cached too, so an offline machine retries
+            // every five minutes rather than on every repaint.
+            if let Ok(mut guard) = CACHE.lock() {
+                *guard = Some((Instant::now(), temp));
+            }
+            REFRESHING.store(false, Ordering::Release);
+        });
     }
-    let output = Command::new("sh")
-        .arg("-c")
-        .arg("curl -s 'wttr.in?format=%t' 2>/dev/null")
-        .output()
-        .ok()?;
-    let temp = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if temp.is_empty() {
-        return None;
-    }
-    *guard = (Instant::now(), temp.clone());
-    Some(temp)
+    cached.map(|(_, temp)| temp).filter(|temp| !temp.is_empty())
 }
 
 #[cfg(not(feature = "full"))]
@@ -1097,20 +2472,61 @@ fn html_tag_texts(html: &str, tags: &[&str]) -> Vec<String> {
 
 struct LauncherWindow {
     desktop: Entity<DesktopModel>,
+    has_been_active: bool,
+    focus_handle: Option<FocusHandle>,
 }
 
 impl LauncherWindow {
-    fn new(desktop: Entity<DesktopModel>, cx: &mut Context<Self>) -> Self {
+    fn new(desktop: Entity<DesktopModel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
+
         cx.subscribe(&desktop, |_, _, _: &DesktopEvent, cx| {
             cx.notify();
         })
         .detach();
 
-        Self { desktop }
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.has_been_active = true;
+            } else if this.has_been_active {
+                this.dismiss(window, cx);
+            }
+        })
+        .detach();
+
+        Self {
+            desktop,
+            has_been_active: false,
+            focus_handle: Some(focus_handle),
+        }
+    }
+
+    fn dismiss(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = window.window_handle().window_id();
+        self.desktop.update(cx, |desktop, cx| {
+            if desktop
+                .launcher
+                .is_some_and(|handle| handle.window_id() == id)
+            {
+                desktop.launcher = None;
+                desktop.changed(cx);
+            }
+        });
+        window.remove_window();
     }
 
     fn backspace(&mut self, cx: &mut Context<Self>) {
-        let query = self.desktop.read(cx).query.clone();
+        let (query, in_sub) = {
+            let d = self.desktop.read(cx);
+            (d.query.clone(), d.view_mode.in_submenu())
+        };
+        if query.is_empty() && in_sub {
+            self.desktop.update(cx, |desktop, cx| {
+                desktop.set_view_mode(ViewMode::Main, cx);
+            });
+            return;
+        }
         let mut next = query;
         next.pop();
         self.desktop.update(cx, |desktop, cx| {
@@ -1128,6 +2544,43 @@ impl LauncherWindow {
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.read(cx).menu_open() {
+            let action_id = {
+                let d = self.desktop.read(cx);
+                let actions = d.actions_for_selected();
+                actions.get(d.selected_action).map(|a| a.id)
+            };
+            if let Some(action_id) = action_id {
+                self.desktop.update(cx, |desktop, cx| {
+                    desktop.execute_item_action(action_id, cx);
+                });
+            }
+            return;
+        }
+        if self.desktop.read(cx).view_mode == ViewMode::Terminal {
+            let line = self.desktop.read(cx).query.clone();
+            self.desktop.update(cx, |desktop, cx| {
+                if !line.trim().is_empty() {
+                    desktop.history.record(&line);
+                }
+                desktop.set_query(String::new(), cx);
+                desktop.apply(PluginAction::TerminalWrite { line }, cx);
+            });
+            return;
+        }
+        let selected_pill = {
+            let d = self.desktop.read(cx);
+            d.pills.get(d.selected_pill).cloned()
+        };
+        if let Some(pill) = selected_pill {
+            self.desktop.update(cx, |desktop, cx| {
+                desktop.execute_pill(pill, cx);
+            });
+            return;
+        }
+        if self.desktop.read(cx).view_mode == ViewMode::Browser {
+            return;
+        }
         let action = self.desktop.read(cx).runner.confirm();
         if let Some(action) = action {
             if !matches!(action, PluginAction::None) {
@@ -1143,27 +2596,24 @@ impl LauncherWindow {
                     }
                     desktop.apply(action, cx);
                 });
-                if let Some(handle) = self.desktop.read(cx).launcher {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                }
-                self.desktop.update(cx, |desktop, cx| {
-                    desktop.launcher = None;
-                    desktop.changed(cx);
-                });
             }
         }
     }
 
     fn select_and_confirm(&mut self, index: usize, cx: &mut Context<Self>) {
-        let count = self.desktop.read(cx).runner.results.len();
-        if count == 0 || index >= count {
-            return;
-        }
         self.desktop.update(cx, |desktop, cx| {
-            desktop.runner.select(index);
-            desktop.changed(cx);
+            if desktop.menu_open() {
+                if let Some(action) = desktop.actions_for_selected().get(index) {
+                    desktop.execute_item_action(action.id, cx);
+                }
+                return;
+            }
+            let index = desktop.first_visible_result() + index;
+            if let Some(pill) = desktop.pills.get(index).cloned() {
+                desktop.select_pill(index);
+                desktop.execute_pill(pill, cx);
+            }
         });
-        self.confirm(cx);
     }
 
     fn delete_word(&mut self, cx: &mut Context<Self>) {
@@ -1182,181 +2632,656 @@ impl LauncherWindow {
 
     fn select_next(&mut self, cx: &mut Context<Self>) {
         self.desktop.update(cx, |desktop, cx| {
-            desktop.runner.select_next();
+            if desktop.menu_open() {
+                let len = desktop.actions_for_selected().len();
+                if len > 0 {
+                    desktop.selected_action = (desktop.selected_action + 1) % len;
+                }
+                desktop.changed(cx);
+                return;
+            }
+            if let Some(next_q) = desktop.history.navigate_down() {
+                desktop.query = next_q;
+                desktop.refresh_runner();
+                desktop.changed(cx);
+                return;
+            }
+            let len = desktop.pills.len();
+            if len > 0 {
+                desktop.select_pill((desktop.selected_pill + 1) % len);
+            }
             desktop.changed(cx);
         });
     }
 
     fn select_previous(&mut self, cx: &mut Context<Self>) {
         self.desktop.update(cx, |desktop, cx| {
-            desktop.runner.select_previous();
+            if desktop.menu_open() {
+                let len = desktop.actions_for_selected().len();
+                if len > 0 {
+                    desktop.selected_action = if desktop.selected_action == 0 {
+                        len - 1
+                    } else {
+                        desktop.selected_action - 1
+                    };
+                }
+                desktop.changed(cx);
+                return;
+            }
+            if desktop.selected_pill == 0 {
+                let current_q = desktop.query.clone();
+                if let Some(prev_q) = desktop.history.navigate_up(&current_q) {
+                    desktop.query = prev_q;
+                    desktop.refresh_runner();
+                    desktop.changed(cx);
+                    return;
+                }
+            }
+            let len = desktop.pills.len();
+            if len > 0 {
+                desktop.select_pill(if desktop.selected_pill == 0 {
+                    len - 1
+                } else {
+                    desktop.selected_pill - 1
+                });
+            }
             desktop.changed(cx);
         });
     }
 
+    fn status_pill(label: String, value: String) -> Div {
+        let metric = shell_top_bar_metric_component(&label, &value);
+        div()
+            .h(px(26.))
+            .px(px(10.))
+            .rounded(px(13.))
+            .bg(rgb(SURFACE_3))
+            .border_1()
+            .border_color(rgb(BORDER_SOFT))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(TEXT_FAINT))
+                    .child(metric.0),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(TEXT))
+                    .child(metric.1),
+            )
+    }
+
+    fn render_status_strip(&self, desktop: &DesktopModel) -> Div {
+        let metrics = TopBarMetrics::detect(desktop);
+        let focused = desktop.layout.focused_title().to_string();
+        let detail = desktop.layout.summary();
+        let header = shell_top_bar_title_component(&focused, &detail);
+        let skinny = desktop.role.skinny();
+        let mut pills = Vec::new();
+        pills.push(("mode".to_string(), desktop.mode.label().to_string()));
+        if !skinny {
+            pills.push(("layout".to_string(), desktop.layout.summary()));
+        }
+        pills.push(("time".to_string(), metrics.clock));
+        pills.push(("date".to_string(), metrics.date));
+        if desktop.role.extras() && !metrics.temp.is_empty() {
+            pills.push(("temp".to_string(), metrics.temp));
+        }
+        pills.push(("power".to_string(), metrics.battery));
+        if !skinny {
+            pills.push(("wifi".to_string(), metrics.wifi));
+        }
+        pills.push(("cpu".to_string(), metrics.load));
+        pills.push(("mem".to_string(), metrics.memory));
+        if !skinny {
+            pills.push(("wl".to_string(), metrics.backend));
+        }
+
+        div()
+            .w(px(760.))
+            .rounded_t(px(8.))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .border_b_0()
+            .px(px(16.))
+            .py(px(8.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(TEXT))
+                            .child(header.0),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(TEXT_DIM))
+                            .child(header.1),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .children(pills.into_iter().map(|(l, v)| Self::status_pill(l, v))),
+            )
+    }
+
+    fn section_header_row(label: &'static str, is_first: bool) -> Div {
+        components::section_header(label, is_first)
+    }
+
     fn render_bar(&self, cx: &App) -> impl IntoElement {
         let desktop = self.desktop.read(cx);
-        let show_results = !desktop.query.trim().is_empty();
-        let selection = desktop.runner.selection_label();
+        let in_submenu = desktop.view_mode.in_submenu();
+        let back_entity = self.desktop.clone();
+
+        if desktop.view_mode == ViewMode::Terminal {
+            let cwd = desktop
+                .terminal
+                .as_ref()
+                .map(|t| t.current_cwd())
+                .unwrap_or_else(|| "~".to_string());
+            let branch = desktop
+                .terminal
+                .as_ref()
+                .and_then(|t| t.current_git_branch());
+            return terminal::render_terminal_starship_header(
+                &cwd,
+                branch.as_deref(),
+                &desktop.query,
+                in_submenu,
+                move |_, cx| {
+                    back_entity.update(cx, |d, cx| {
+                        d.set_view_mode(ViewMode::Main, cx);
+                    });
+                },
+            );
+        }
+
+        if desktop.view_mode == ViewMode::Browser {
+            let url_display = if !desktop.query.is_empty() {
+                desktop.query.clone()
+            } else {
+                desktop.browser.active_url().to_string()
+            };
+            return div()
+                .w_full()
+                .h(px(components::Theme::HEADER_HEIGHT))
+                .px(px(16.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .id("browser-back-btn")
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| {
+                            back_entity.update(cx, |d, cx| {
+                                d.set_view_mode(ViewMode::Main, cx);
+                            });
+                        })
+                        .child(icons::sf_icon(
+                            icons::SfSymbol::ChevronLeft,
+                            15.0,
+                            TC_TEXT_SECONDARY,
+                        )),
+                )
+                .child(icons::sf_icon(
+                    icons::SfSymbol::Globe,
+                    13.0,
+                    TC_TEXT_SECONDARY,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .font(font("Geist Mono"))
+                        .text_size(px(15.))
+                        .text_color(rgb(if desktop.query.is_empty() {
+                            TC_TEXT_PRIMARY
+                        } else {
+                            0x60a5fa
+                        }))
+                        .child(url_display),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(TC_TEXT_TERTIARY))
+                        .child("↵ to load"),
+                );
+        }
+
+        let selection = if desktop.pills.is_empty() {
+            "0 results".to_string()
+        } else {
+            format!("{}/{}", desktop.selected_pill + 1, desktop.pills.len())
+        };
         let subtitle = if desktop.query.trim().is_empty() {
             shell_text_component(
                 "LauncherEmpty",
-                &[("message", "type to search desktop actions")],
+                &[("message", "Search for apps and commands...")],
             )
         } else {
-            desktop
-                .runner
-                .selected_result()
-                .map(|result| format!("{} via {}", result.subtitle, result.plugin_id))
-                .unwrap_or_else(|| "no match".to_string())
+            desktop.live_hint()
         };
         let meta = shell_text_component(
             "LauncherMeta",
             &[("selection", &selection), ("subtitle", &subtitle)],
         );
+        let placeholder = match desktop.view_mode {
+            ViewMode::Main => "Search for apps and commands...",
+            ViewMode::WindowControls => "Search windows and layout commands...",
+            ViewMode::Browser => "Enter URL or search bang (!g, !gh, !yt, !wiki, !rs)...",
+            ViewMode::Terminal => "Type a command... (↵ to run)",
+            ViewMode::ClipboardHistory => "Search clipboard history...",
+            ViewMode::FileSearch => "Search files (/path)...",
+        };
         let query = if desktop.query.is_empty() {
-            " ".to_string()
+            placeholder.to_string()
         } else {
             desktop.query.clone()
         };
         let bar = shell_bar_component(&query, &meta);
 
         div()
-            .w(px(680.))
-            .h(px(48.))
-            .when(show_results, |bar| bar.rounded_t(px(6.)))
-            .when(!show_results, |bar| bar.rounded(px(6.)))
-            .bg(rgb(SURFACE_2))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .px(px(18.))
+            .w_full()
+            .h(px(components::Theme::HEADER_HEIGHT))
+            .px(px(16.))
             .flex()
             .items_center()
             .gap(px(12.))
+            .child(if in_submenu {
+                div()
+                    .id("rover-submenu-back")
+                    .w(px(22.))
+                    .h(px(22.))
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        back_entity.update(cx, |d, cx| {
+                            d.set_view_mode(ViewMode::Main, cx);
+                        });
+                    })
+                    .child(icons::sf_icon(
+                        icons::SfSymbol::ChevronLeft,
+                        15.0,
+                        TC_TEXT_SECONDARY,
+                    ))
+            } else {
+                div()
+                    .id("tinycast-search-icon")
+                    .w(px(22.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::sf_icon(
+                        icons::SfSymbol::MagnifyingGlass,
+                        15.0,
+                        TC_TEXT_SECONDARY,
+                    ))
+            })
             .child(
                 div()
                     .flex_1()
-                    .text_size(px(16.))
-                    .text_color(rgb(TEXT))
-                    .child(bar.0),
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .text_color(rgb(if desktop.query.is_empty() {
+                                TC_TEXT_TERTIARY
+                            } else {
+                                TC_TEXT_PRIMARY
+                            }))
+                            .child(bar.0),
+                    )
+                    .child(
+                        div()
+                            .ml(px(3.))
+                            .w(px(2.))
+                            .h(px(22.))
+                            .rounded(px(1.))
+                            .bg(rgb(0x38bdf8)),
+                    ),
+            )
+    }
+
+    fn render_terminal_inline(&self, desktop: &DesktopModel) -> Div {
+        terminal::render_warp_terminal(desktop.terminal.as_ref())
+    }
+
+    fn browser_engine_badge(desktop: &DesktopModel) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(8.))
+            .py(px(4.))
+            .mb(px(2.))
+            .rounded(px(6.))
+            .bg(rgb(components::Theme::BAR_SURFACE))
+            .border_1()
+            .border_color(rgb(components::Theme::CARD_BORDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(icons::sf_icon(icons::SfSymbol::Globe, 12., 0x60a5fa))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(0x94a3b8))
+                            .child("Alpenglow Browser Engine"),
+                    ),
             )
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgb(TEXT_DIM))
-                    .child(bar.1),
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(div().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(rgb(0x34d399)))
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .font_family("Geist Mono")
+                            .text_color(rgb(0xe2e8f0))
+                            .child(desktop.browser_engine.engine_name.clone()),
+                    ),
             )
     }
 
     fn render_results(&self, cx: &App) -> impl IntoElement {
         let desktop = self.desktop.read(cx);
 
-        if desktop.query.trim().is_empty() {
-            return div();
+        if desktop.view_mode == ViewMode::Terminal {
+            return self.render_terminal_inline(desktop);
         }
 
-        if desktop.runner.results.is_empty() {
+        if desktop.pills.is_empty() {
+            let message = if desktop.view_mode == ViewMode::Browser {
+                "Use the browser window for this command"
+            } else {
+                "No matching applications or commands"
+            };
             return div()
-                .w(px(680.))
-                .rounded_b(px(6.))
-                .bg(rgb(SURFACE_2))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .border_t_0()
-                .px(px(18.))
-                .py(px(12.))
-                .text_size(px(12.))
-                .text_color(rgb(TEXT_DIM))
+                .w_full()
+                .px(px(16.))
+                .py(px(16.))
+                .text_size(px(13.))
+                .text_color(rgb(TC_TEXT_SECONDARY))
                 .child(shell_text_component(
                     "LauncherNoResults",
-                    &[("message", "No results")],
+                    &[("message", message)],
                 ));
         }
 
+        let mut list = div()
+            .w_full()
+            .px(px(8.))
+            .pt(px(4.))
+            .pb(px(8.))
+            .flex()
+            .flex_col()
+            .gap(px(0.));
+
+        let mut current_section: Option<&'static str> = None;
+        if desktop.view_mode == ViewMode::Browser {
+            list = list.child(Self::browser_engine_badge(desktop));
+            current_section = Some("Quicklinks");
+        }
+        for (index, pill) in desktop
+            .pills
+            .iter()
+            .enumerate()
+            .skip(desktop.first_visible_result())
+            .take(8)
+        {
+            if current_section != Some(pill.section) {
+                let is_first = current_section.is_none();
+                current_section = Some(pill.section);
+                list = list.child(Self::section_header_row(pill.section, is_first));
+            }
+
+            let selected = index == desktop.selected_pill;
+            let desktop_entity = self.desktop.clone();
+            let pill_clone = pill.clone();
+            let row = shell_row_component(
+                pill.badge.label().unwrap_or(""),
+                &pill.title,
+                &pill.subtitle,
+            );
+            let inline_preview = (!pill.subtitle.is_empty()
+                && matches!(
+                    pill.kind_label,
+                    "Snippet" | "Quicklink" | "Calculator" | "Dictionary"
+                ))
+            .then(|| SharedString::from(pill.subtitle.clone()));
+
+            let row_el = components::list_row(
+                SharedString::from(format!("rover-pill-{index}")),
+                selected,
+                icons::SfSymbol::from_glyph(pill.icon_glyph),
+                pill.icon_bg,
+                pill.running,
+                row.1,
+                inline_preview,
+                &pill.keycaps,
+                pill.kind_label,
+            )
+            .on_click(move |_, _, cx| {
+                let p = pill_clone.clone();
+                desktop_entity.update(cx, |desktop, cx| {
+                    desktop.select_pill(index);
+                    desktop.execute_pill(p, cx);
+                });
+            });
+
+            list = list.child(row_el);
+        }
+
+        list
+    }
+
+    fn render_actions_overlay(&self, desktop: &DesktopModel) -> Div {
+        let actions = desktop.actions_for_selected();
+        let selected_action = desktop.selected_action;
+        let is_app_menu = desktop.show_app_menu && !desktop.show_actions;
+
         div()
-            .w(px(680.))
-            .rounded_b(px(6.))
-            .bg(rgb(SURFACE_2))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .border_t_0()
-            .p(px(6.))
-            .gap(px(2.))
-            .children(
-                desktop
-                    .runner
-                    .results
-                    .iter()
-                    .enumerate()
-                    .map(|(index, result)| {
-                        let selected = index == desktop.runner.selected;
-                        let desktop = self.desktop.clone();
-                        let detail = format!("{} via {}", result.subtitle, result.plugin_id);
-                        let row = shell_row_component(
-                            if selected { ">" } else { "$" },
-                            &result.title,
-                            &detail,
-                        );
+            .absolute()
+            .bottom(px(52.))
+            .left(px(0.))
+            .right(px(0.))
+            .px(px(8.))
+            .pb(px(4.))
+            .flex()
+            .when(!is_app_menu, |row| row.justify_end())
+            .when(is_app_menu, |row| row.justify_start())
+            .child(
+                div()
+                    .w(px(272.))
+                    .rounded(px(18.))
+                    .bg(rgb(components::Theme::POPOVER_BG))
+                    .border_1()
+                    .border_color(rgb(TC_BORDER))
+                    .p(px(6.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .children(actions.into_iter().enumerate().map(|(idx, act)| {
+                        let is_sel = idx == selected_action;
+                        let entity = self.desktop.clone();
+                        let action_id = act.id;
+                        components::popover_row(
+                            SharedString::from(format!("rover-item-action-{idx}")),
+                            act.label,
+                            is_sel,
+                            &act.keycaps,
+                        )
+                        .on_click(move |_, _, cx| {
+                            entity.update(cx, |d, cx| {
+                                d.execute_item_action(action_id, cx);
+                            });
+                        })
+                    }))
+                    .child(div().my(px(4.)).h(px(1.)).w_full().bg(rgb(TC_CARD_STROKE)))
+                    .child(
                         div()
-                            .id(SharedString::from(format!("launcher-result-{index}")))
-                            .rounded(px(4.))
-                            .bg(if selected {
-                                rgb(ACCENT_DIM)
-                            } else {
-                                rgb(SURFACE_2)
-                            })
-                            .px(px(12.))
-                            .py(px(8.))
+                            .h(px(26.))
+                            .px(px(10.))
                             .flex()
                             .items_center()
-                            .gap(px(12.))
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                desktop.update(cx, |desktop, cx| {
-                                    desktop.runner.select(index);
-                                    desktop.changed(cx);
-                                });
-                                let action = desktop.read(cx).runner.confirm();
-                                if let Some(action) = action {
-                                    if !matches!(action, PluginAction::None) {
-                                        desktop.update(cx, |desktop, cx| {
-                                            desktop.apply(action, cx);
-                                        });
-                                        if let Some(handle) = desktop.read(cx).launcher {
-                                            let _ = handle
-                                                .update(cx, |_, window, _| window.remove_window());
-                                        }
-                                        desktop.update(cx, |desktop, cx| {
-                                            desktop.launcher = None;
-                                            desktop.changed(cx);
-                                        });
-                                    }
+                            .text_size(px(12.5))
+                            .text_color(rgb(TC_TEXT_TERTIARY))
+                            .child("Search for actions..."),
+                    ),
+            )
+    }
+
+    fn render_footer(&self, cx: &Context<Self>) -> Div {
+        let desktop = self.desktop.read(cx);
+        let primary_label = if desktop.menu_open() {
+            desktop
+                .actions_for_selected()
+                .get(desktop.selected_action)
+                .map(|action| action.label)
+        } else if desktop.view_mode == ViewMode::Terminal {
+            Some("Run")
+        } else {
+            desktop
+                .pills
+                .get(desktop.selected_pill)
+                .map(RoverPill::primary_verb)
+        };
+        let app_menu_entity = self.desktop.clone();
+        let actions_entity = self.desktop.clone();
+
+        div()
+            .w_full()
+            .h(px(components::Theme::BOTTOM_BAR_HEIGHT))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                components::circle_icon_button(
+                    "tinycast-app-menu-btn",
+                    icons::SfSymbol::Equal,
+                    desktop.show_app_menu,
+                )
+                .on_click(move |_, _, cx| {
+                    app_menu_entity.update(cx, |d, cx| {
+                        d.show_app_menu = !d.show_app_menu;
+                        if d.show_app_menu {
+                            d.show_actions = false;
+                        }
+                        d.selected_action = 0;
+                        d.changed(cx);
+                    });
+                }),
+            )
+            .child(
+                div()
+                    .h(px(36.))
+                    .rounded(px(18.))
+                    .bg(rgb(TC_GLASS_BG))
+                    .p(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .when_some(primary_label, |bar, label| {
+                        bar.child(
+                            components::bar_button(
+                                "tinycast-primary-action-btn",
+                                label,
+                                false,
+                                true,
+                                &["↵"],
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
+                        )
+                    })
+                    .child(
+                        components::bar_button(
+                            "rover-footer-actions-btn",
+                            "Actions",
+                            desktop.show_actions,
+                            false,
+                            &["Super", "K"],
+                        )
+                        .on_click(move |_, _, cx| {
+                            actions_entity.update(cx, |d, cx| {
+                                d.show_actions = !d.show_actions;
+                                if d.show_actions {
+                                    d.show_app_menu = false;
                                 }
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(if selected {
-                                        rgb(ACCENT)
-                                    } else {
-                                        rgb(TEXT_FAINT)
-                                    })
-                                    .child(row.0),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(13.))
-                                    .text_color(if selected { rgb(TEXT) } else { rgb(TEXT_DIM) })
-                                    .child(row.1),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(TEXT_FAINT))
-                                    .child(row.2),
-                            )
-                    }),
+                                d.selected_action = 0;
+                                d.changed(cx);
+                            });
+                        }),
+                    ),
+            )
+    }
+
+    fn render_toast(
+        notif: &notifications::Notification,
+        desktop: Entity<DesktopModel>,
+        index: usize,
+    ) -> impl IntoElement {
+        let border = match notif.urgency.as_str() {
+            "critical" => 0xff4444,
+            "low" => 0x444466,
+            _ => 0x4488ff,
+        };
+        div()
+            .id(SharedString::from(format!("toast-{index}")))
+            .w(px(750.))
+            .rounded(px(12.))
+            .bg(rgb(TC_CARD_FILL))
+            .border_1()
+            .border_color(rgb(border))
+            .px(px(12.))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                desktop.update(cx, |d, cx| {
+                    d.notifications.dismiss(index);
+                    d.changed(cx);
+                });
+            })
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(TC_TEXT_PRIMARY))
+                    .child(format!("{}: {}", notif.title, notif.body)),
+            )
+            .child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(rgb(TC_TEXT_TERTIARY))
+                    .child("dismiss"),
             )
     }
 }
@@ -1590,6 +3515,7 @@ impl Render for SettingsWindow {
         let stack = desktop.mode == WindowMode::Stack;
         let center = desktop.mode == WindowMode::Center;
         let grid = desktop.mode == WindowMode::Grid;
+        let niri = desktop.mode == WindowMode::NiriStrip;
         let status_bar = if desktop.status_bar {
             "enabled"
         } else {
@@ -1737,6 +3663,11 @@ impl Render for SettingsWindow {
                                                         "Grid",
                                                         WindowMode::Grid,
                                                         grid,
+                                                    ))
+                                                    .child(self.mode_button(
+                                                        "Niri strip",
+                                                        WindowMode::NiriStrip,
+                                                        niri,
                                                     ))
                                                     .child(self.action_button(
                                                         "Cycle mode",
@@ -2140,205 +4071,509 @@ impl Render for SettingsWindow {
 
 impl Render for LauncherWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .font(ui_font())
-            .key_context("alpenglowed")
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| {
-                this.confirm(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ClearQueryAction, _, cx| {
-                this.desktop.update(cx, |desktop, cx| {
+        // The fullscreen desktop owns the status bar and notifications on Alpenglow.
+        if cfg!(target_os = "macos") {
+            self.desktop.update(cx, |desktop, _| {
+                desktop.notifications.poll();
+                #[cfg(feature = "compositor")]
+                desktop.poll_compositor();
+            });
+        }
+
+        let desktop_entity = self.desktop.clone();
+        let desktop = self.desktop.read(cx);
+        let show_status =
+            cfg!(target_os = "macos") && desktop.status_bar && !desktop.external_polybar;
+        let show_popover = desktop.menu_open();
+        let active_notifs: Vec<_> = desktop
+            .notifications
+            .active
+            .iter()
+            .enumerate()
+            .map(|(i, n)| Self::render_toast(&n.notification, desktop_entity.clone(), i))
+            .collect();
+
+        let mut root = div().size_full().font(ui_font()).key_context("alpenglowed");
+        if let Some(ref fh) = self.focus_handle {
+            root = root.track_focus(fh);
+        }
+
+        root.on_action(cx.listener(|_, _: &Quit, _, cx| {
+            cx.quit();
+        }))
+        .on_action(cx.listener(|this, _: &FocusBar, window, cx| {
+            this.dismiss(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &Confirm, _, cx| {
+            this.confirm(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleActionsMenu, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.show_actions = !desktop.show_actions;
+                if desktop.show_actions {
+                    desktop.show_app_menu = false;
+                }
+                desktop.selected_action = 0;
+                desktop.changed(cx);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ClearQueryAction, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.set_query(String::new(), cx);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSettingsWindow, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(PluginAction::ToggleSettings, cx);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleStatusBarAction, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.toggle_status_bar(cx);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &CycleWindowModeAction, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(PluginAction::CycleWindowMode, cx);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleTerminalPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(PluginAction::ToggleTerminal, cx);
+            });
+        }))
+        .on_action(cx.listener(|this, _: &SplitRow, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::SplitRow,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &SplitColumn, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::SplitColumn,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &FlipAxis, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::FlipAxis,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ResetLayout, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::Reset,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &NudgeLeft, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::NudgeLeft,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &NudgeRight, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::NudgeRight,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &NudgeUp, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::NudgeUp,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &NudgeDown, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::NudgeDown,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ExpandWindow, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::ExpandWindow,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ContractWindow, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::ContractWindow,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &GrowPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::GrowFocused,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ShrinkPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::ShrinkFocused,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &FocusNextPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::FocusNext,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &FocusPreviousPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::FocusPrevious,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &FocusFirstPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::FocusFirst,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &FocusLastPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::FocusLast,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &BalancePanesAction, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::BalancePanes,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &CenterFocusedAction, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::CenterFocused,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &MoveWindowLeft, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::MoveLeft,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &MoveWindowRight, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::MoveRight,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &MoveWindowUp, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::MoveUp,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &MoveWindowDown, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::MoveDown,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ClosePane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::CloseFocused,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &ToggleFloatPane, _, cx| {
+            this.desktop.update(cx, |desktop, cx| {
+                desktop.apply(
+                    PluginAction::Layout {
+                        action: layout::LayoutAction::ToggleFloat,
+                    },
+                    cx,
+                );
+            });
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult1, _, cx| {
+            this.select_and_confirm(0, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult2, _, cx| {
+            this.select_and_confirm(1, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult3, _, cx| {
+            this.select_and_confirm(2, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult4, _, cx| {
+            this.select_and_confirm(3, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult5, _, cx| {
+            this.select_and_confirm(4, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult6, _, cx| {
+            this.select_and_confirm(5, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult7, _, cx| {
+            this.select_and_confirm(6, cx);
+        }))
+        .on_action(cx.listener(|this, _: &SelectResult8, _, cx| {
+            this.select_and_confirm(7, cx);
+        }))
+        .on_action(cx.listener(|this, _: &DefocusBar, window, cx| {
+            let mut should_close = false;
+            this.desktop.update(cx, |desktop, cx| {
+                if desktop.menu_open() {
+                    desktop.show_actions = false;
+                    desktop.show_app_menu = false;
+                    desktop.selected_action = 0;
+                    desktop.changed(cx);
+                } else if !desktop.query.is_empty() {
                     desktop.set_query(String::new(), cx);
-                });
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult1, _, cx| {
-                this.select_and_confirm(0, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult2, _, cx| {
-                this.select_and_confirm(1, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult3, _, cx| {
-                this.select_and_confirm(2, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult4, _, cx| {
-                this.select_and_confirm(3, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult5, _, cx| {
-                this.select_and_confirm(4, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult6, _, cx| {
-                this.select_and_confirm(5, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult7, _, cx| {
-                this.select_and_confirm(6, cx);
-            }))
-            .on_action(cx.listener(|this, _: &SelectResult8, _, cx| {
-                this.select_and_confirm(7, cx);
-            }))
-            .on_action(cx.listener(|this, _: &DefocusBar, window, cx| {
-                let id = window.window_handle().window_id();
-                this.desktop.update(cx, move |desktop, cx| {
-                    if desktop
-                        .launcher
-                        .is_some_and(|handle| handle.window_id() == id)
-                    {
-                        desktop.launcher = None;
-                        desktop.changed(cx);
-                    }
-                });
-                window.remove_window();
-            }))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                let key = event.keystroke.key.as_str();
-                if key == "backspace" {
-                    if event.keystroke.modifiers.platform {
-                        this.delete_word(cx);
-                    } else {
-                        this.backspace(cx);
-                    }
-                    cx.stop_propagation();
-                    return;
+                } else if desktop.view_mode.in_submenu() {
+                    desktop.set_view_mode(ViewMode::Main, cx);
+                } else if desktop.active_category != BarCategory::All {
+                    desktop.set_category(BarCategory::All, cx);
+                } else {
+                    should_close = true;
                 }
-                if key == "up" {
-                    this.select_previous(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if key == "down" {
-                    this.select_next(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if key == "enter" {
-                    this.confirm(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                if key == "tab" {
-                    let title = this
-                        .desktop
-                        .read(cx)
-                        .runner
-                        .selected_result()
-                        .map(|r| r.title.clone());
-                    if let Some(title) = title {
-                        this.desktop.update(cx, |desktop, cx| {
-                            desktop.set_query(title, cx);
-                        });
+            });
+            if should_close {
+                this.dismiss(window, cx);
+            }
+        }))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            let key = event.keystroke.key.as_str();
+            let mods = event.keystroke.modifiers;
+
+            // Paste from clipboard (Cmd+V or Ctrl+V)
+            if (mods.platform || mods.control) && key == "v" {
+                if let Some(item) = cx.read_from_clipboard() {
+                    if let Some(text) = item.text() {
+                        this.append(&text, cx);
                         cx.stop_propagation();
                         return;
                     }
                 }
-                if event.keystroke.modifiers == Modifiers::default() {
-                    if let Some(ch) = event.keystroke.key_char.as_deref() {
-                        if ch.chars().count() == 1 && !ch.chars().all(|c| c.is_control()) {
-                            this.append(ch, cx);
-                            cx.stop_propagation();
-                        }
-                    }
+            }
+
+            // Clear query (Cmd+Backspace)
+            if mods.platform && key == "backspace" {
+                this.desktop.update(cx, |desktop, cx| {
+                    desktop.set_query(String::new(), cx);
+                });
+                cx.stop_propagation();
+                return;
+            }
+
+            if key == "backspace" {
+                if mods.alt {
+                    this.delete_word(cx);
+                } else {
+                    this.backspace(cx);
                 }
-            }))
-            .child(
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w(px(680.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(0.))
-                            .child(self.render_bar(cx))
-                            .child(self.render_results(cx)),
-                    ),
-            )
+                cx.stop_propagation();
+                return;
+            }
+            if key == "up" {
+                this.select_previous(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "down" {
+                this.select_next(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "enter" {
+                this.confirm(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if key == "tab" {
+                if mods.shift {
+                    this.desktop.update(cx, |desktop, cx| {
+                        let next = desktop.active_category.next();
+                        desktop.set_category(next, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+                let title = this
+                    .desktop
+                    .read(cx)
+                    .pills
+                    .get(this.desktop.read(cx).selected_pill)
+                    .map(|p| p.title.clone());
+                if let Some(title) = title {
+                    this.desktop.update(cx, |desktop, cx| {
+                        desktop.set_query(title, cx);
+                    });
+                    cx.stop_propagation();
+                    return;
+                }
+            }
+
+            let typed = if let Some(ch) = event.keystroke.key_char.as_deref() {
+                Some(ch.to_string())
+            } else if key == "space" {
+                Some(" ".to_string())
+            } else if key.chars().count() == 1 && !key.chars().all(|c| c.is_control()) {
+                Some(key.to_string())
+            } else {
+                None
+            };
+
+            if !mods.platform && !mods.control && !mods.alt {
+                if let Some(ch) = typed {
+                    this.append(&ch, cx);
+                    cx.stop_propagation();
+                }
+            }
+        }))
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .when(show_status, |col| {
+                    col.child(self.render_status_strip(self.desktop.read(cx)))
+                })
+                .child(
+                    div()
+                        .relative()
+                        .w(px(750.))
+                        .h(px(475.))
+                        .rounded(px(26.))
+                        .bg(rgb(TC_SCRIM))
+                        .border_1()
+                        .border_color(rgb(TC_PANEL_STROKE))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(
+                            div()
+                                .w_full()
+                                .flex_1()
+                                .pt(px(10.))
+                                .overflow_hidden()
+                                .flex()
+                                .flex_col()
+                                .child(self.render_bar(cx))
+                                .child(self.render_results(cx)),
+                        )
+                        .child(self.render_footer(cx))
+                        .when(show_popover, |panel| {
+                            panel.child(self.render_actions_overlay(self.desktop.read(cx)))
+                        }),
+                )
+                .when(
+                    cfg!(target_os = "macos") && !active_notifs.is_empty(),
+                    |col| {
+                        col.child(
+                            div()
+                                .pt(px(6.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(active_notifs),
+                        )
+                    },
+                ),
+        )
     }
 }
 
 impl DesktopWindow {
-    fn render_terminal_panel(desktop: &DesktopModel) -> Div {
-        let lines = desktop
-            .terminal
-            .as_ref()
-            .map(|t| t.output())
-            .unwrap_or_default();
-        div()
-            .absolute()
-            .bottom(px(0.))
-            .left(px(0.))
-            .right(px(0.))
-            .h(px(240.))
-            .bg(rgb(0x0a0e14))
-            .border_t_1()
-            .border_color(rgb(BORDER))
-            .p(px(12.))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .mb(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(0x88ff88))
-                            .child("$ terminal"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(TEXT_FAINT))
-                            .child("type directly, Ctrl-C to interrupt, 'exit' to close"),
-                    ),
-            )
-            .child(
-                div().flex_1().flex().flex_col().gap(px(2.)).children(
-                    lines
-                        .iter()
-                        .rev()
-                        .take(40)
-                        .rev()
-                        .map(|line| Self::render_terminal_line(line)),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(4.))
-                    .py(px(6.))
-                    .bg(rgb(0x11151a))
-                    .rounded(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(0x88ff88))
-                            .child("$"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(12.))
-                            .text_color(rgb(TEXT))
-                            .child(desktop.terminal_input.clone()),
-                    )
-                    .child(div().w(px(6.)).h(px(14.)).bg(rgb(0x88ff88))),
-            )
-    }
-
-    fn render_terminal_line(line: &str) -> Div {
-        div()
-            .text_size(px(12.))
-            .text_color(rgb(0xc0c0c0))
-            .font(ui_font())
-            .child(line.to_string())
-    }
-
     fn render_toast(
         notif: &notifications::Notification,
         desktop: Entity<DesktopModel>,
@@ -2362,7 +4597,10 @@ impl DesktopWindow {
             .gap(px(4.))
             .cursor_pointer()
             .on_click(move |_, _, cx| {
-                desktop.update(cx, |d, _| d.notifications.dismiss(index));
+                desktop.update(cx, |d, cx| {
+                    d.notifications.dismiss(index);
+                    d.changed(cx);
+                });
             })
             .child(
                 div()
@@ -2380,23 +4618,29 @@ impl DesktopWindow {
 }
 
 impl Render for DesktopWindow {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.desktop.update(cx, |desktop, _| {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        const PAD: f32 = 24.;
+        let viewport = window.viewport_size();
+        let (status, top_inset) = self.desktop.update(cx, |desktop, _| {
+            let status = desktop.status_bar && !desktop.external_polybar;
+            let top_inset = if status {
+                72.
+            } else if desktop.external_polybar {
+                54.
+            } else {
+                PAD
+            };
+            desktop.layout.set_workarea(
+                f32::from(viewport.width) - 2. * PAD,
+                f32::from(viewport.height) - top_inset - PAD,
+            );
             desktop.notifications.poll();
             #[cfg(feature = "compositor")]
             desktop.poll_compositor();
+            (status, top_inset)
         });
         let desktop_entity = self.desktop.clone();
         let desktop = self.desktop.read(cx);
-        let layout = desktop.layout.view();
-        let status = desktop.status_bar && !desktop.external_polybar;
-        let top_inset = if status {
-            72.
-        } else if desktop.external_polybar {
-            54.
-        } else {
-            24.
-        };
 
         let mut root =
             div()
@@ -2666,9 +4910,12 @@ impl Render for DesktopWindow {
                     this.desktop.update(cx, |desktop, cx| {
                         desktop.apply(PluginAction::ToggleTerminal, cx);
                     });
+                    if this.desktop.read(cx).view_mode == ViewMode::Terminal {
+                        focus_or_open_launcher(&this.desktop, cx);
+                    }
                 }))
-                .child(div().size_full().p(px(24.)).pt(px(top_inset)).child(
-                    Self::render_workspace(&self.desktop, &layout, &desktop.mode, cx),
+                .child(div().size_full().p(px(PAD)).pt(px(top_inset)).child(
+                    Self::render_workspace(&self.desktop, &desktop.layout, &desktop.mode),
                 ));
 
         if status {
@@ -2697,8 +4944,21 @@ impl Render for DesktopWindow {
             );
         }
 
-        if desktop.terminal_open {
-            root = root.child(Self::render_terminal_panel(desktop));
+        if desktop.view_mode == ViewMode::Terminal && desktop.launcher.is_none() {
+            root = root.child(
+                div()
+                    .id("desktop-terminal")
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(240.))
+                    .overflow_hidden()
+                    .bg(rgb(SURFACE_2))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| focus_or_open_launcher(&desktop_entity, cx))
+                    .child(terminal::render_warp_terminal(desktop.terminal.as_ref())),
+            );
         }
 
         root
@@ -2709,7 +4969,7 @@ fn launcher_window_options(cx: &App) -> WindowOptions {
     WindowOptions {
         app_id: Some("alpenglowed-launcher".into()),
         titlebar: None,
-        window_bounds: Some(WindowBounds::centered(size(px(760.), px(260.)), cx)),
+        window_bounds: Some(WindowBounds::centered(size(px(750.), px(475.)), cx)),
         kind: WindowKind::PopUp,
         is_movable: false,
         is_resizable: false,
@@ -2760,7 +5020,7 @@ fn open_launcher_window(desktop: &Entity<DesktopModel>, cx: &mut App) -> AnyWind
     let desktop_entity = desktop.clone();
     let handle = cx
         .open_window(launcher_window_options(cx), move |window, cx| {
-            let view = cx.new(|cx| LauncherWindow::new(desktop_entity, cx));
+            let view = cx.new(|cx| LauncherWindow::new(desktop_entity, window, cx));
             window.activate_window();
             view
         })
@@ -2803,12 +5063,25 @@ fn focus_or_open_launcher(desktop: &Entity<DesktopModel>, cx: &mut App) {
         return;
     };
 
-    if handle
-        .update(cx, |_, window, _| {
+    let mut closed = false;
+    let update_result = handle.update(cx, |_, window, _| {
+        if window.is_window_active() {
+            window.remove_window();
+            closed = true;
+        } else {
             window.activate_window();
-        })
-        .is_ok()
-    {
+        }
+    });
+
+    if closed {
+        desktop.update(cx, |desktop, cx| {
+            desktop.launcher = None;
+            desktop.changed(cx);
+        });
+        return;
+    }
+
+    if update_result.is_ok() {
         return;
     }
 
@@ -2841,6 +5114,105 @@ fn open_or_focus_settings(desktop: &Entity<DesktopModel>, cx: &mut App) {
     open_settings_window(desktop, cx);
 }
 
+fn handle_cli_subcommand(args: &[String]) -> Option<i32> {
+    let sub = args.first()?.as_str();
+    let rest = if args.len() > 1 {
+        args[1..].join(" ")
+    } else {
+        String::new()
+    };
+    match sub {
+        "open" => {
+            if rest.trim().is_empty() {
+                eprintln!("usage: alpenglowed open <url>");
+                return Some(2);
+            }
+            let url = if rest.starts_with("http://") || rest.starts_with("https://") {
+                rest
+            } else {
+                format!("https://{}", rest.trim())
+            };
+            if let Err(error) = Command::new(plugin::URL_OPENER).arg(&url).spawn() {
+                eprintln!("could not open {url}: {error}");
+                return Some(1);
+            }
+            println!("opened {url}");
+            Some(0)
+        }
+        "search" => {
+            if rest.trim().is_empty() {
+                eprintln!("usage: alpenglowed search <query>");
+                return Some(2);
+            }
+            let url = match plugin::parse_browser_command(&rest) {
+                Some(plugin::BrowserCommand::Search { engine_name, query }) => {
+                    plugin::browser_search_url(&engine_name, &query)
+                }
+                _ => plugin::browser_search_url("google", rest.trim()),
+            };
+            if let Err(error) = Command::new(plugin::URL_OPENER).arg(&url).spawn() {
+                eprintln!("could not search {url}: {error}");
+                return Some(1);
+            }
+            println!("searched {url}");
+            Some(0)
+        }
+        "launch" => {
+            if rest.trim().is_empty() {
+                eprintln!("usage: alpenglowed launch <app>");
+                return Some(2);
+            }
+            if let Err(error) = Command::new(rest.trim()).spawn() {
+                eprintln!("could not launch {}: {error}", rest.trim());
+                return Some(1);
+            }
+            println!("launched {}", rest.trim());
+            Some(0)
+        }
+        "run" => {
+            if rest.trim().is_empty() {
+                eprintln!("usage: alpenglowed run <command>");
+                return Some(2);
+            }
+            let status = Command::new("sh")
+                .arg("-c")
+                .arg(&rest)
+                .status()
+                .map(|s| s.code().unwrap_or(1))
+                .unwrap_or(1);
+            Some(status)
+        }
+        "niri" => {
+            let Some(action) = layout::LayoutAction::from_label(rest.trim()) else {
+                eprintln!("unknown niri action: {}", rest.trim());
+                return Some(2);
+            };
+            if let Err(error) = session::dispatch(&session::SessionRequest::Layout {
+                action: action.clone(),
+            }) {
+                eprintln!("niri {} failed: {error}", action.label());
+                return Some(1);
+            }
+            println!("niri {}", action.label());
+            Some(0)
+        }
+        "mode" => {
+            let Some(mode) = WindowMode::from_label(rest.trim()) else {
+                eprintln!("unknown window mode: {}", rest.trim());
+                return Some(2);
+            };
+            if let Err(error) = session::dispatch(&session::SessionRequest::SetWindowMode { mode })
+            {
+                eprintln!("mode {} failed: {error}", mode.label());
+                return Some(1);
+            }
+            println!("mode {}", mode.label());
+            Some(0)
+        }
+        _ => None,
+    }
+}
+
 fn session_role_or_exit() -> role::SessionRole {
     role::SessionRole::resolve().unwrap_or_else(|error| {
         eprintln!("{}", error.message());
@@ -2849,8 +5221,17 @@ fn session_role_or_exit() -> role::SessionRole {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = handle_cli_subcommand(&raw_args) {
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
+
     if std::env::args().any(|arg| arg == "--help") {
-        eprintln!("alpenglowed — Alpenglow desktop shell");
+        eprintln!("alpenglowed — Alpenglow desktop launcher & window shell");
+        eprintln!("Subcommands: open <url> | search <q> | browser | terminal | launch <app> | run <cmd> | niri <action> | mode <mode>");
         eprintln!("Flags:");
         eprintln!("  ALPENGLOWED_ROLE  potato|desktop (potatoes is a deprecated alias for potato)");
         eprintln!("  --session-contract  Print the Alpenglow session contract as JSON");
@@ -2864,6 +5245,10 @@ fn main() {
         eprintln!("  --notify=msg      Send notification to daemon");
         eprintln!("  --smoke-wayland   Test Wayland connection");
         eprintln!("  --open-settings   Open settings window at startup");
+        eprintln!("  --settings-section=windows|system|interface|session");
+        eprintln!("  --browser         Open a standalone browser");
+        eprintln!("  --terminal        Start the launcher in terminal view");
+        eprintln!("  --standalone-terminal  Open a standalone terminal");
         eprintln!("  --floating        Start in floating mode");
         eprintln!("  --demo-layout     Use demo layout with 4 panes");
         return;
@@ -2958,92 +5343,140 @@ fn main() {
         ensure_wayland_display();
     }
 
-    Application::new().run(move |cx: &mut App| {
-        let _ = cx
-            .text_system()
-            .add_fonts(vec![Cow::Borrowed(GEIST), Cow::Borrowed(GEIST_MONO)]);
+    Application::new()
+        .with_assets(icons::IconAssets)
+        .run(move |cx: &mut App| {
+            browser::bind_browser_keys(cx);
+            browser::ensure_regular_activation_policy();
 
-        cx.bind_keys([
-            KeyBinding::new("cmd-space", FocusBar, None),
-            KeyBinding::new("escape", DefocusBar, None),
-            KeyBinding::new("enter", Confirm, None),
-            KeyBinding::new("cmd-q", Quit, None),
-            KeyBinding::new("cmd-shift-]", FocusNextPane, None),
-            KeyBinding::new("cmd-shift-[", FocusPreviousPane, None),
-            KeyBinding::new("cmd-shift--", ClosePane, None),
-            KeyBinding::new("cmd-alt-f", ToggleFloatPane, None),
-            KeyBinding::new("cmd-alt-h", SplitRow, None),
-            KeyBinding::new("cmd-alt-v", SplitColumn, None),
-            KeyBinding::new("cmd-alt-x", FlipAxis, None),
-            KeyBinding::new("cmd-alt-r", ResetLayout, None),
-            KeyBinding::new("cmd-alt-left", NudgeLeft, None),
-            KeyBinding::new("cmd-alt-right", NudgeRight, None),
-            KeyBinding::new("cmd-alt-up", NudgeUp, None),
-            KeyBinding::new("cmd-alt-down", NudgeDown, None),
-            KeyBinding::new("cmd-alt-=", ExpandWindow, None),
-            KeyBinding::new("cmd-alt--", ContractWindow, None),
-            KeyBinding::new("cmd-alt-l", GrowPane, None),
-            KeyBinding::new("cmd-alt-j", ShrinkPane, None),
-            KeyBinding::new("cmd-alt-t", ToggleTerminalPane, None),
-            KeyBinding::new("cmd-,", ToggleSettingsWindow, None),
-            KeyBinding::new("cmd-b", ToggleStatusBarAction, None),
-            KeyBinding::new("cmd-alt-m", CycleWindowModeAction, None),
-            KeyBinding::new("cmd-k", ClearQueryAction, None),
-            KeyBinding::new("cmd-alt-b", BalancePanesAction, None),
-            KeyBinding::new("cmd-alt-c", CenterFocusedAction, None),
-            KeyBinding::new("cmd-shift-left", MoveWindowLeft, None),
-            KeyBinding::new("cmd-shift-right", MoveWindowRight, None),
-            KeyBinding::new("cmd-shift-up", MoveWindowUp, None),
-            KeyBinding::new("cmd-shift-down", MoveWindowDown, None),
-            KeyBinding::new("cmd-alt-1", FocusFirstPane, None),
-            KeyBinding::new("cmd-alt-9", FocusLastPane, None),
-            KeyBinding::new("cmd-1", SelectResult1, None),
-            KeyBinding::new("cmd-2", SelectResult2, None),
-            KeyBinding::new("cmd-3", SelectResult3, None),
-            KeyBinding::new("cmd-4", SelectResult4, None),
-            KeyBinding::new("cmd-5", SelectResult5, None),
-            KeyBinding::new("cmd-6", SelectResult6, None),
-            KeyBinding::new("cmd-7", SelectResult7, None),
-            KeyBinding::new("cmd-8", SelectResult8, None),
-        ]);
+            let _ = cx
+                .text_system()
+                .add_fonts(vec![Cow::Borrowed(GEIST), Cow::Borrowed(GEIST_MONO)]);
 
-        let desktop_options = options.clone();
-        #[cfg(feature = "compositor")]
-        let desktop =
-            cx.new(|_| DesktopModel::new(desktop_options, _compositor_rx, _compositor_tx));
-        #[cfg(not(feature = "compositor"))]
-        let desktop = cx.new(|_| DesktopModel::new(desktop_options));
-        open_desktop_window(&desktop, cx);
+            cx.bind_keys([
+                KeyBinding::new("cmd-space", FocusBar, None),
+                KeyBinding::new("escape", DefocusBar, None),
+                KeyBinding::new("enter", Confirm, None),
+                KeyBinding::new("cmd-k", ToggleActionsMenu, None),
+                KeyBinding::new("ctrl-k", ToggleActionsMenu, None),
+                KeyBinding::new("cmd-shift-k", ClearQueryAction, None),
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-shift-]", FocusNextPane, None),
+                KeyBinding::new("cmd-shift-[", FocusPreviousPane, None),
+                KeyBinding::new("cmd-shift--", ClosePane, None),
+                KeyBinding::new("cmd-alt-f", ToggleFloatPane, None),
+                KeyBinding::new("cmd-alt-h", SplitRow, None),
+                KeyBinding::new("cmd-alt-v", SplitColumn, None),
+                KeyBinding::new("cmd-alt-x", FlipAxis, None),
+                KeyBinding::new("cmd-alt-r", ResetLayout, None),
+                KeyBinding::new("cmd-alt-left", NudgeLeft, None),
+                KeyBinding::new("cmd-alt-right", NudgeRight, None),
+                KeyBinding::new("cmd-alt-up", NudgeUp, None),
+                KeyBinding::new("cmd-alt-down", NudgeDown, None),
+                KeyBinding::new("cmd-alt-=", ExpandWindow, None),
+                KeyBinding::new("cmd-alt--", ContractWindow, None),
+                KeyBinding::new("cmd-alt-l", GrowPane, None),
+                KeyBinding::new("cmd-alt-j", ShrinkPane, None),
+                KeyBinding::new("cmd-alt-t", ToggleTerminalPane, None),
+                KeyBinding::new("cmd-,", ToggleSettingsWindow, None),
+                KeyBinding::new("cmd-b", ToggleStatusBarAction, None),
+                KeyBinding::new("cmd-alt-m", CycleWindowModeAction, None),
+                KeyBinding::new("cmd-alt-b", BalancePanesAction, None),
+                KeyBinding::new("cmd-alt-c", CenterFocusedAction, None),
+                KeyBinding::new("cmd-shift-left", MoveWindowLeft, None),
+                KeyBinding::new("cmd-shift-right", MoveWindowRight, None),
+                KeyBinding::new("cmd-shift-up", MoveWindowUp, None),
+                KeyBinding::new("cmd-shift-down", MoveWindowDown, None),
+                KeyBinding::new("cmd-alt-1", FocusFirstPane, None),
+                KeyBinding::new("cmd-alt-9", FocusLastPane, None),
+                KeyBinding::new("cmd-1", SelectResult1, None),
+                KeyBinding::new("cmd-2", SelectResult2, None),
+                KeyBinding::new("cmd-3", SelectResult3, None),
+                KeyBinding::new("cmd-4", SelectResult4, None),
+                KeyBinding::new("cmd-5", SelectResult5, None),
+                KeyBinding::new("cmd-6", SelectResult6, None),
+                KeyBinding::new("cmd-7", SelectResult7, None),
+                KeyBinding::new("cmd-8", SelectResult8, None),
+            ]);
 
-        if let Some(source) = installer_source() {
-            match installer_command(&source).spawn() {
-                Ok(mut child) => {
-                    std::thread::spawn(move || match child.wait() {
-                        Ok(status) if !status.success() => {
-                            eprintln!("{INSTALLER_GUI} exited with {status}");
+            let standalone_terminal = raw_args.iter().any(|arg| arg == "--standalone-terminal");
+            let mut desktop_options = options.clone();
+            if standalone_terminal {
+                desktop_options.initial_view_mode = ViewMode::Main;
+            }
+            #[cfg(feature = "compositor")]
+            let desktop =
+                cx.new(|cx| DesktopModel::new(desktop_options, cx, _compositor_rx, _compositor_tx));
+            #[cfg(not(feature = "compositor"))]
+            let desktop = cx.new(|cx| DesktopModel::new(desktop_options, cx));
+
+            if cfg!(target_os = "macos") {
+                status_item::setup_status_item();
+                let desktop_menu = desktop.clone();
+                let async_cx = cx.to_async();
+                cx.foreground_executor()
+                    .spawn(async move {
+                        loop {
+                            async_cx
+                                .background_executor()
+                                .timer(std::time::Duration::from_millis(60))
+                                .await;
+                            if status_item::poll_menu_clicked() {
+                                let _ = async_cx.update(|cx| {
+                                    focus_or_open_launcher(&desktop_menu, cx);
+                                });
+                            }
                         }
-                        Err(error) => eprintln!("Could not wait for {INSTALLER_GUI}: {error}"),
-                        _ => {}
-                    });
+                    })
+                    .detach();
+            }
+
+            let installer = installer_source();
+            if installer.is_none() {
+                if standalone_terminal {
+                    terminal::open_standalone_terminal_window(cx);
                     return;
                 }
-                Err(error) => {
-                    let message = format!("Could not start {INSTALLER_GUI}: {error}");
-                    eprintln!("{message}");
-                    desktop.update(cx, |desktop, cx| {
-                        desktop.set_last_action("Installer", message);
-                        desktop.changed(cx);
-                    });
+                if options.initial_view_mode == ViewMode::Browser {
+                    browser::open_browser_window(None, cx);
+                    return;
                 }
             }
-        }
 
-        if options.open_settings {
-            open_or_focus_settings(&desktop, cx);
-        } else {
-            focus_or_open_launcher(&desktop, cx);
-        }
-    });
+            // A standalone app must not replace the running shell's notification socket.
+            desktop.update(cx, |desktop, _| desktop.notifications.start());
+            if !cfg!(target_os = "macos") {
+                open_desktop_window(&desktop, cx);
+            }
+            if let Some(source) = installer {
+                match installer_command(&source).spawn() {
+                    Ok(mut child) => {
+                        std::thread::spawn(move || match child.wait() {
+                            Ok(status) if !status.success() => {
+                                eprintln!("{INSTALLER_GUI} exited with {status}");
+                            }
+                            Err(error) => eprintln!("Could not wait for {INSTALLER_GUI}: {error}"),
+                            _ => {}
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        let message = format!("Could not start {INSTALLER_GUI}: {error}");
+                        eprintln!("{message}");
+                        desktop.update(cx, |desktop, cx| {
+                            desktop.set_last_action("Installer", message);
+                            desktop.changed(cx);
+                        });
+                    }
+                }
+            }
+
+            if options.open_settings {
+                open_or_focus_settings(&desktop, cx);
+            } else {
+                focus_or_open_launcher(&desktop, cx);
+            }
+        });
 }
 
 impl UiOptions {
@@ -3065,6 +5498,21 @@ impl UiOptions {
             || cfg.external_polybar.unwrap_or(false);
         let open_settings = std::env::args().any(|arg| arg == "--open-settings")
             || cfg.open_settings.unwrap_or(false);
+        let initial_view_mode =
+            if std::env::args().any(|arg| arg == "browser" || arg == "--browser") {
+                ViewMode::Browser
+            } else if std::env::args().any(|arg| arg == "terminal" || arg == "--terminal") {
+                ViewMode::Terminal
+            } else {
+                match std::env::var("ALPENGLOWED_VIEW").as_deref() {
+                    Ok("windows" | "niri") => ViewMode::WindowControls,
+                    Ok("browser") => ViewMode::Browser,
+                    Ok("terminal") => ViewMode::Terminal,
+                    Ok("clipboard") => ViewMode::ClipboardHistory,
+                    Ok("files") => ViewMode::FileSearch,
+                    _ => ViewMode::Main,
+                }
+            };
         let initial_query = std::env::args()
             .find_map(|arg| arg.strip_prefix("--query=").map(ToString::to_string))
             .or_else(|| std::env::var("ALPENGLOWED_QUERY").ok())
@@ -3097,6 +5545,7 @@ impl UiOptions {
             mode,
             demo_layout,
             role,
+            initial_view_mode,
         }
     }
 }
@@ -3177,13 +5626,34 @@ fn write_external_bar_state(desktop: &DesktopModel) {
 }
 
 fn external_bar_state() -> Option<ExternalBarState> {
-    let data = fs::read(external_bar_state_path()).ok()?;
-    serde_json::from_slice(&data).ok()
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let data = fs::read(external_bar_state_path()).ok()?;
+        serde_json::from_slice(&data).ok()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "full")]
+    #[test]
+    fn temp_value_should_not_block_on_a_slow_network() {
+        let (send, receive) = std::sync::mpsc::channel();
+        let value = cached_temperature(move || {
+            receive
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .unwrap_or_default()
+        });
+        assert_eq!(value, None);
+        // A synchronous fetch would have timed out and dropped the receiver.
+        send.send("20C".to_string()).unwrap();
+    }
 
     #[test]
     fn html_list_items_should_extract_li_text() {
@@ -3215,31 +5685,48 @@ mod tests {
 
     #[test]
     fn shell_row_component_should_render_launcher_row() {
-        let row = shell_row_component(">", "Tile windows", "window mode");
-        assert_eq!(row.0, ">");
-        assert_eq!(row.1, "Tile windows");
-        assert_eq!(row.2, "window mode");
+        let mut ctx = TemplateContext::new();
+        ctx.set("marker", TemplateValue::Str(">".into()));
+        ctx.set("title", TemplateValue::Str("Tile windows".into()));
+        ctx.set("subtitle", TemplateValue::Str("window mode".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "LauncherRow", &ctx).unwrap();
+        assert_eq!(
+            html_tag_texts(&html, &["strong", "h2", "p"]),
+            [">", "Tile windows", "window mode"]
+        );
     }
 
     #[test]
     fn shell_bar_component_should_render_launcher_bar() {
-        let bar = shell_bar_component("window", "1/6 window mode");
-        assert_eq!(bar.0, "window");
-        assert_eq!(bar.1, "1/6 window mode");
+        let mut ctx = TemplateContext::new();
+        ctx.set("query", TemplateValue::Str("window".into()));
+        ctx.set("meta", TemplateValue::Str("1/6 window mode".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "LauncherBar", &ctx).unwrap();
+        assert_eq!(
+            html_tag_texts(&html, &["h1", "p"]),
+            ["window", "1/6 window mode"]
+        );
     }
 
     #[test]
     fn shell_top_bar_title_component_should_render_header() {
-        let header = shell_top_bar_title_component("alpenglowed", "focused pane detail");
-        assert_eq!(header.0, "alpenglowed");
-        assert_eq!(header.1, "focused pane detail");
+        let mut ctx = TemplateContext::new();
+        ctx.set("title", TemplateValue::Str("alpenglowed".into()));
+        ctx.set("subtitle", TemplateValue::Str("focused pane detail".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "TopBarTitle", &ctx).unwrap();
+        assert_eq!(
+            html_tag_texts(&html, &["h1", "p"]),
+            ["alpenglowed", "focused pane detail"]
+        );
     }
 
     #[test]
     fn shell_top_bar_metric_component_should_render_value() {
-        let metric = shell_top_bar_metric_component("clock", "11:27");
-        assert_eq!(metric.0, "clock");
-        assert_eq!(metric.1, "11:27");
+        let mut ctx = TemplateContext::new();
+        ctx.set("label", TemplateValue::Str("clock".into()));
+        ctx.set("value", TemplateValue::Str("11:27".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "TopBarMetric", &ctx).unwrap();
+        assert_eq!(html_tag_texts(&html, &["strong", "p"]), ["clock", "11:27"]);
     }
 
     #[test]
@@ -3265,21 +5752,24 @@ mod tests {
 
     #[test]
     fn shell_section_header_component_should_render_settings_header() {
-        let header = shell_section_header_component("Windows", "root row");
-        assert_eq!(header.0, "Windows");
-        assert_eq!(header.1, "root row");
+        let mut ctx = TemplateContext::new();
+        ctx.set("title", TemplateValue::Str("Windows".into()));
+        ctx.set("detail", TemplateValue::Str("root row".into()));
+        let html =
+            render_component_file_to_html(SHELL_CREPUS, "SettingsSectionHeader", &ctx).unwrap();
+        assert_eq!(html_tag_texts(&html, &["h2", "p"]), ["Windows", "root row"]);
     }
 
     #[test]
     fn shell_status_row_component_should_render_settings_pills() {
-        let row = shell_status_row_component("tiling", "3 tiled 1 floating", "Workspace");
+        let mut ctx = TemplateContext::new();
+        ctx.set("mode", TemplateValue::Str("tiling".into()));
+        ctx.set("layout", TemplateValue::Str("3 tiled 1 floating".into()));
+        ctx.set("focused", TemplateValue::Str("Workspace".into()));
+        let html = render_component_file_to_html(SHELL_CREPUS, "SettingsStatusRow", &ctx).unwrap();
         assert_eq!(
-            row,
-            vec![
-                "tiling".to_string(),
-                "3 tiled 1 floating".to_string(),
-                "Workspace".to_string()
-            ]
+            html_list_items(&html),
+            ["tiling", "3 tiled 1 floating", "Workspace"]
         );
     }
 
@@ -3293,5 +5783,142 @@ mod tests {
         assert!(command
             .get_envs()
             .any(|(name, value)| name == "ALPENGLOWED_INSTALLER_TARGET" && value.is_none()));
+    }
+
+    #[test]
+    fn row_offsets_priority_pipeline_orders_terminal_url_calc_win_and_help() {
+        let term = RowOffsets::compute("> cargo test", ViewMode::Main, true);
+        assert!(term.has_terminal);
+        assert!(!term.has_url);
+
+        let bang = RowOffsets::compute("! ls -la", ViewMode::Main, true);
+        assert!(bang.has_terminal);
+
+        let macro_row = RowOffsets::compute("!shrug", ViewMode::Main, true);
+        assert!(macro_row.has_macro);
+        assert!(!macro_row.has_terminal);
+
+        let url = RowOffsets::compute("github.com/smithay", ViewMode::Main, true);
+        assert!(url.has_url);
+
+        let search_bang = RowOffsets::compute("!gh smithay", ViewMode::Main, true);
+        assert!(search_bang.has_url);
+        assert!(!search_bang.has_terminal);
+
+        for command in ["reload", "refresh", "r!", "tabs", "history", "bk rust"] {
+            assert!(
+                !RowOffsets::compute(command, ViewMode::Main, true).has_url,
+                "{command}"
+            );
+        }
+
+        let calc = RowOffsets::compute("24 * 7", ViewMode::Main, true);
+        assert!(calc.has_calc);
+
+        let win = RowOffsets::compute("niri cycle", ViewMode::Main, true);
+        assert!(win.has_win);
+
+        let help = RowOffsets::compute("help niri", ViewMode::Main, true);
+        assert!(help.has_help);
+    }
+
+    #[test]
+    fn query_history_navigates_with_prefix_matching() {
+        let mut hist = QueryHistory::new();
+        hist.record("g rust");
+        hist.record("niri cycle-width");
+        hist.record("niri focus-column-right");
+
+        assert_eq!(
+            hist.navigate_up("niri"),
+            Some("niri focus-column-right".to_string())
+        );
+        assert_eq!(
+            hist.navigate_up("niri"),
+            Some("niri cycle-width".to_string())
+        );
+        assert_eq!(hist.navigate_up("niri"), None);
+        assert_eq!(
+            hist.navigate_down(),
+            Some("niri focus-column-right".to_string())
+        );
+        assert_eq!(hist.navigate_down(), Some("niri".to_string()));
+    }
+
+    #[test]
+    fn view_mode_and_cli_subcommands_handle_niri_and_modes() {
+        assert!(!ViewMode::Main.in_submenu());
+        assert!(ViewMode::WindowControls.in_submenu());
+        assert!(ViewMode::Browser.in_submenu());
+        assert!(ViewMode::Terminal.in_submenu());
+
+        assert_eq!(
+            handle_cli_subcommand(&["niri".to_string(), "invalid-action".to_string()]),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn exact_commands_precede_suggestions_and_keep_their_runner_identity() {
+        let mut runner = Runner::new();
+        for (query, expected) in [
+            ("open settings", PluginAction::OpenSettings),
+            (
+                "niri",
+                PluginAction::SetWindowMode {
+                    mode: WindowMode::NiriStrip,
+                },
+            ),
+        ] {
+            runner.query = query.to_owned();
+            runner.update_with_windows(&[]);
+            let suggestion = RoverPill::browser(
+                "Open in Browser",
+                String::new(),
+                "🔗",
+                TC_ICON_SURFACE,
+                vec![],
+                plugin::BrowserCommand::Navigate("https://settings".into()),
+            );
+            let mut pills = vec![suggestion];
+            DesktopModel::append_results(&mut pills, &runner, WindowMode::Floating, query);
+            assert!(
+                matches!(&pills[0].action, RoverPillAction::Plugin { action, .. } if *action == expected)
+            );
+            assert_eq!(pills[1].result_index(), None);
+            for index in 0..runner.results.len() {
+                runner.select(index);
+                let row = RoverPill::selected_result(&pills, &runner).unwrap();
+                assert!(
+                    matches!(&pills[row].action, RoverPillAction::Plugin { action, .. } if Some(action) == runner.confirm().as_ref())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tinycast_row_classifier_assigns_linux_keycaps_and_sections() {
+        let (sec, kind, glyph, _, _, keys) = classify_plugin_row(
+            "Switch Room",
+            &PluginAction::Layout {
+                action: layout::LayoutAction::CycleRoomLayout,
+            },
+            WindowMode::NiriStrip,
+        );
+        assert_eq!(sec, "Favorites");
+        assert_eq!(kind, "Window");
+        assert_eq!(glyph, "⊞");
+        assert!(keys.is_empty());
+
+        let (sec_snap, kind_snap, _, _, _, keys_snap) = classify_plugin_row(
+            "Left Half",
+            &PluginAction::Layout {
+                action: layout::LayoutAction::SnapLeftHalf,
+            },
+            WindowMode::Floating,
+        );
+        assert_eq!(sec_snap, "Favorites");
+        assert_eq!(kind_snap, "Window");
+        assert_eq!(keys_snap, vec!["Super", "Alt", "←"]);
     }
 }

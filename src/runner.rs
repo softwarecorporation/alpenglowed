@@ -13,6 +13,8 @@ pub enum WindowMode {
     Stack,
     Center,
     Grid,
+    #[serde(alias = "niri")]
+    NiriStrip,
 }
 
 impl WindowMode {
@@ -24,6 +26,19 @@ impl WindowMode {
             Self::Stack => "stack",
             Self::Center => "center",
             Self::Grid => "grid",
+            Self::NiriStrip => "niri",
+        }
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self {
+            Self::NiriStrip => "Niri Strip (Scrollable Columns)",
+            Self::Tiling => "Tiling (BSP Tree)",
+            Self::Floating => "Windowing (Floating)",
+            Self::Monocle => "Monocle (Maximized)",
+            Self::Stack => "Stack (Cascaded)",
+            Self::Center => "Center (Focused Deck)",
+            Self::Grid => "Grid (Equal Cells)",
         }
     }
 
@@ -35,6 +50,7 @@ impl WindowMode {
             Self::Stack,
             Self::Center,
             Self::Grid,
+            Self::NiriStrip,
         ]
     }
 
@@ -45,10 +61,16 @@ impl WindowMode {
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
-        Self::all()
-            .iter()
-            .copied()
-            .find(|mode| mode.label() == label)
+        match label.trim().to_lowercase().replace('-', "_").as_str() {
+            "niri" | "niri_strip" | "strip" | "scrollable" | "columns" => Some(Self::NiriStrip),
+            "tiling" | "tile" | "bsp" => Some(Self::Tiling),
+            "floating" | "float" | "windowing" => Some(Self::Floating),
+            "monocle" | "max" => Some(Self::Monocle),
+            "stack" => Some(Self::Stack),
+            "center" | "centered" => Some(Self::Center),
+            "grid" => Some(Self::Grid),
+            _ => None,
+        }
     }
 }
 
@@ -163,6 +185,30 @@ mod tests {
     use crate::plugin::WindowTarget;
 
     #[test]
+    fn window_modes_cycle_in_compositor_order() {
+        use WindowMode::*;
+        let modes = [Tiling, Floating, Monocle, Stack, Center, Grid, NiriStrip];
+        assert_eq!(WindowMode::all(), modes);
+        for (index, mode) in modes.iter().enumerate() {
+            assert_eq!(mode.next(), modes[(index + 1) % modes.len()]);
+        }
+    }
+
+    #[test]
+    fn niri_accepts_both_wire_names_but_sends_niri_strip() {
+        use crate::session::SessionRequest;
+        let canonical = r#"{"type":"set_window_mode","mode":"niri_strip"}"#;
+        for payload in [canonical, r#"{"type":"set_window_mode","mode":"niri"}"#] {
+            let request: SessionRequest = serde_json::from_str(payload).unwrap();
+            assert_eq!(serde_json::to_string(&request).unwrap(), canonical);
+        }
+        assert_eq!(WindowMode::NiriStrip.label(), "niri");
+        for label in [" NIRI-Strip ", "strip", "scrollable", "columns"] {
+            assert_eq!(WindowMode::from_label(label), Some(WindowMode::NiriStrip));
+        }
+    }
+
+    #[test]
     fn update_should_return_shell_action_when_query_starts_with_prompt() {
         let mut runner = Runner::new();
         runner.query = "> echo ok".to_string();
@@ -174,6 +220,36 @@ mod tests {
                 command: "echo ok".to_string()
             })
         );
+    }
+
+    #[test]
+    fn confirm_preserves_copy_text_for_notes_snippets_and_dictionary() {
+        let mut runner = Runner::with_role(crate::role::SessionRole::Potato);
+        for (plugin, query, expected) in [
+            ("notes", "note: Sam's $5\n50% off", "Sam's $5\n50% off"),
+            ("snippets", "snippet shrug", "¯\\_(ツ)_/¯"),
+            (
+                "dictionary",
+                "define ephemeral",
+                "adj. Lasting for a very short time; transitory.",
+            ),
+        ] {
+            runner.query = query.to_string();
+            runner.update_with_windows(&[]);
+            let index = runner
+                .results
+                .iter()
+                .position(|row| row.plugin_id == plugin)
+                .unwrap();
+            runner.select(index);
+            assert_eq!(
+                runner.confirm(),
+                Some(PluginAction::Copy {
+                    text: expected.to_string()
+                }),
+                "{query}"
+            );
+        }
     }
 
     #[test]

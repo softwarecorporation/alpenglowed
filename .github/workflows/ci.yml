@@ -5,12 +5,30 @@ on:
   pull_request:
 
 jobs:
+  native-browser:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the AppKit browser and shell integration
+        run: |
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDKROOT"
+          cargo test --locked -p alpenglowed --features crepuscularity-gpui/runtime-shaders
+
   rust:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            xvfb xauth xdotool imagemagick tesseract-ocr tesseract-ocr-eng foot fonts-dejavu-core \
+            libx11-xcb1 libxi6 libxcursor1 libxrandr2 libwayland-egl1 \
+            libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
+      - run: cargo test --locked -p alpenglowed-comp
       - run: cargo check
       - run: cargo test
       - run: cargo check --no-default-features
@@ -18,3 +36,16 @@ jobs:
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy --all-targets --no-default-features --locked -- -D warnings
       - run: cargo fmt --check
+      - run: cargo build --locked -p alpenglowed-comp -p alpenglowed
+      - name: Smoke test nested compositor and GPUI desktop
+        shell: bash
+        run: |
+          mkdir -p target/graphical-smoke
+          timeout -k 5s 150s xvfb-run -a -e target/graphical-smoke/xvfb.log \
+            -s '-screen 0 1440x900x24 -dpi 96 -noreset' \
+            python3 -u scripts/smoke-graphical.py 2>&1 | tee target/graphical-smoke/run.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graphical-smoke
+          path: target/graphical-smoke/
