@@ -4,13 +4,14 @@ use std::process::Command;
 
 use crepuscularity_gpui::prelude::*;
 use crepuscularity_gpui::{
-    actions, div, font, px, rgb, rgba, App, Bounds, Context, Div, FocusHandle, FontWeight,
-    KeyBinding, KeyDownEvent, Point, Render, SharedString, Size, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
+    actions, div, font, px, rgb, rgba, App, Bounds, ClipboardItem, Context, Div, FocusHandle,
+    FontWeight, KeyBinding, KeyDownEvent, Point, Render, SharedString, Size, TitlebarOptions,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions,
 };
 
 use crate::components::Theme;
 use crate::icons::{self, SfSymbol};
+use crate::plugin;
 
 actions!(
     alpenglow_browser,
@@ -969,32 +970,6 @@ pub fn browser_current_title() -> Option<String> {
     }
 }
 
-pub fn copy_to_clipboard(text: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let child = Command::new("pbcopy")
-            .stdin(std::process::Stdio::piped())
-            .spawn();
-        if let Ok(mut c) = child {
-            if let Some(mut stdin) = c.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(text.as_bytes());
-            }
-            let _ = c.wait();
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "printf '%s' '{}' | wl-copy 2>/dev/null || printf '%s' '{}' | xclip -selection clipboard 2>/dev/null",
-                text, text
-            ))
-            .spawn();
-    }
-}
-
 /// Renders the minimal Internal Browser viewport.
 ///
 /// On macOS, attaches the native WKWebView directly into the window canvas.
@@ -1276,10 +1251,37 @@ impl StandaloneBrowserWindow {
         self.bookmarks.contains(&self.active_url())
     }
 
-    pub fn copy_url(&mut self) {
-        let url = self.active_url();
-        copy_to_clipboard(&url);
+    fn copy_url(&mut self) -> ClipboardItem {
         self.copied_toast = true;
+        ClipboardItem::new_string(self.active_url())
+    }
+
+    fn bang_search(query: &str) -> (&'static str, &str, String) {
+        let (bang, terms) = query.split_once(' ').unwrap_or((query, ""));
+        let bang = bang.trim_start_matches('!').to_ascii_lowercase();
+        let engine = match bang.as_str() {
+            "cr" | "crate" => "crates",
+            "w" => "wiki",
+            other => other,
+        };
+        let label = match engine {
+            "g" | "google" => "Google",
+            "gh" | "github" => "GitHub",
+            "rs" | "docs.rs" => "Docs.rs",
+            "crates" | "crates.io" | "cargo" => "Crates.io",
+            "yt" | "youtube" => "YouTube",
+            "wiki" | "wikipedia" => "Wikipedia",
+            "arch" | "archwiki" => "ArchWiki",
+            "hn" => "Hacker News",
+            "pp" | "perplexity" => "Perplexity",
+            "r" | "reddit" => "Reddit",
+            "so" | "stackoverflow" => "Stack Overflow",
+            "amz" | "amazon" => "Amazon",
+            "x" | "twitter" => "Twitter",
+            "maps" => "Maps",
+            _ => "DuckDuckGo",
+        };
+        (label, terms, plugin::browser_search_url(engine, terms))
     }
 
     pub fn execute_command(&mut self, query: &str) {
@@ -1290,24 +1292,12 @@ impl StandaloneBrowserWindow {
         let target_url = if q.starts_with("http://") || q.starts_with("https://") {
             q.to_string()
         } else if q.starts_with('!') {
-            let parts: Vec<&str> = q.splitn(2, ' ').collect();
-            let bang = parts[0];
-            let rest = parts.get(1).copied().unwrap_or("");
-            match bang {
-                "!g" => format!("https://www.google.com/search?q={rest}"),
-                "!gh" => format!("https://github.com/search?q={rest}"),
-                "!rs" => format!("https://docs.rs/releases/search?query={rest}"),
-                "!cr" | "!crate" => format!("https://crates.io/search?q={rest}"),
-                "!yt" => format!("https://www.youtube.com/results?search_query={rest}"),
-                "!w" | "!wiki" => {
-                    format!("https://en.wikipedia.org/wiki/Special:Search?search={rest}")
-                }
-                _ => format!("https://duckduckgo.com/?q={rest}"),
-            }
+            let (_, _, url) = Self::bang_search(q);
+            url
         } else if q.contains('.') && !q.contains(' ') {
             format!("https://{q}")
         } else {
-            format!("https://duckduckgo.com/?q={}", q)
+            plugin::browser_search_url("duckduckgo", q)
         };
         self.navigate(target_url);
         self.command_bar_open = false;
@@ -1329,27 +1319,7 @@ impl StandaloneBrowserWindow {
                     action: OmnibarAction::Navigate(q.to_string()),
                 });
             } else if q.starts_with('!') {
-                let parts: Vec<&str> = q.splitn(2, ' ').collect();
-                let bang = parts[0];
-                let rest = parts.get(1).copied().unwrap_or("");
-                let (engine_name, target) = match bang {
-                    "!g" => ("Google", format!("https://www.google.com/search?q={rest}")),
-                    "!gh" => ("GitHub", format!("https://github.com/search?q={rest}")),
-                    "!rs" => (
-                        "Docs.rs",
-                        format!("https://docs.rs/releases/search?query={rest}"),
-                    ),
-                    "!cr" | "!crate" => ("Crates.io", format!("https://crates.io/search?q={rest}")),
-                    "!yt" => (
-                        "YouTube",
-                        format!("https://www.youtube.com/results?search_query={rest}"),
-                    ),
-                    "!w" | "!wiki" => (
-                        "Wikipedia",
-                        format!("https://en.wikipedia.org/wiki/Special:Search?search={rest}"),
-                    ),
-                    _ => ("DuckDuckGo", format!("https://duckduckgo.com/?q={rest}")),
-                };
+                let (engine_name, rest, target) = Self::bang_search(q);
                 list.push(OmnibarCandidate {
                     title: format!("Search {engine_name}"),
                     subtitle: format!("Query: '{rest}'"),
@@ -1371,23 +1341,21 @@ impl StandaloneBrowserWindow {
                     subtitle: format!("Search web for '{q}'"),
                     icon: SfSymbol::MagnifyingGlass,
                     icon_color: TC_ACCENT,
-                    action: OmnibarAction::Navigate(format!("https://duckduckgo.com/?q={q}")),
+                    action: OmnibarAction::Navigate(plugin::browser_search_url("duckduckgo", q)),
                 });
                 list.push(OmnibarCandidate {
                     title: "Search Docs.rs".to_string(),
                     subtitle: format!("Rust documentation for '{q}'"),
                     icon: SfSymbol::DocOnDoc,
                     icon_color: 0xf59e0b,
-                    action: OmnibarAction::Navigate(format!(
-                        "https://docs.rs/releases/search?query={q}"
-                    )),
+                    action: OmnibarAction::Navigate(plugin::browser_search_url("docs.rs", q)),
                 });
                 list.push(OmnibarCandidate {
                     title: "Search GitHub".to_string(),
                     subtitle: format!("Repositories for '{q}'"),
                     icon: SfSymbol::DocTextMagnifyingGlass,
                     icon_color: 0xa78bfa,
-                    action: OmnibarAction::Navigate(format!("https://github.com/search?q={q}")),
+                    action: OmnibarAction::Navigate(plugin::browser_search_url("github", q)),
                 });
             }
 
@@ -1471,13 +1439,21 @@ impl StandaloneBrowserWindow {
         list
     }
 
-    pub fn execute_omnibar_action(&mut self, action: OmnibarAction) {
+    fn dispatch_omnibar_action(&mut self, action: OmnibarAction, cx: &App) {
+        if let Some(item) = self.execute_omnibar_action(action) {
+            cx.write_to_clipboard(item);
+        }
+    }
+
+    fn execute_omnibar_action(&mut self, action: OmnibarAction) -> Option<ClipboardItem> {
+        self.command_bar_open = false;
+        self.command_query.clear();
         match action {
             OmnibarAction::Navigate(url) => self.navigate(url),
             OmnibarAction::SwitchTab(idx) => self.switch_tab(idx),
             OmnibarAction::NewTab => self.new_tab(None),
             OmnibarAction::Reload => self.reload(),
-            OmnibarAction::CopyUrl => self.copy_url(),
+            OmnibarAction::CopyUrl => return Some(self.copy_url()),
             OmnibarAction::Bookmark => self.toggle_bookmark(),
             OmnibarAction::DuplicateTab => self.new_tab(Some(self.active_url())),
             OmnibarAction::CloseTab => self.close_tab(self.active_tab),
@@ -1485,8 +1461,7 @@ impl StandaloneBrowserWindow {
                 let _ = install_web_app(&self.active_url(), &self.active_url());
             }
         }
-        self.command_bar_open = false;
-        self.command_query.clear();
+        None
     }
 }
 
@@ -1612,7 +1587,7 @@ impl Render for StandaloneBrowserWindow {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &BrowserCopyUrl, _, cx| {
-                this.copy_url();
+                cx.write_to_clipboard(this.copy_url());
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &BrowserNextTab, _, cx| {
@@ -1779,7 +1754,7 @@ impl Render for StandaloneBrowserWindow {
                         return;
                     }
                     if mods.shift && key == "c" {
-                        this.copy_url();
+                        cx.write_to_clipboard(this.copy_url());
                         cx.notify();
                         cx.stop_propagation();
                         return;
@@ -1850,7 +1825,7 @@ impl Render for StandaloneBrowserWindow {
                         if !cands.is_empty() {
                             let sel = this.command_selected.min(cands.len() - 1);
                             let action = cands[sel].action.clone();
-                            this.execute_omnibar_action(action);
+                            this.dispatch_omnibar_action(action, cx);
                         } else {
                             let q = this.command_query.clone();
                             this.execute_command(&q);
@@ -2180,7 +2155,7 @@ impl Render for StandaloneBrowserWindow {
                                     .gap(px(3.))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_url();
+                                        cx.write_to_clipboard(this.copy_url());
                                         cx.notify();
                                     }))
                                     .child(icons::sf_icon(
@@ -2412,7 +2387,7 @@ impl Render for StandaloneBrowserWindow {
                                                             .justify_between()
                                                             .cursor_pointer()
                                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.execute_omnibar_action(cand_action.clone());
+                                                                this.dispatch_omnibar_action(cand_action.clone(), cx);
                                                                 cx.notify();
                                                             }))
                                                             .child(
@@ -2721,8 +2696,34 @@ mod tests {
         win.execute_command("simple search terms");
         assert_eq!(
             win.active_url(),
-            "https://duckduckgo.com/?q=simple search terms"
+            "https://duckduckgo.com/?q=simple%20search%20terms"
         );
+
+        let direct = "https://example.org/?a=1+2&b=%2B#section";
+        for (query, expected) in [
+            ("!cr a&b", "https://crates.io/search?q=a%26b"),
+            ("!crate C++", "https://crates.io/search?q=C%2B%2B"),
+            (
+                "!w C++",
+                "https://en.wikipedia.org/wiki/Special:Search?search=C%2B%2B",
+            ),
+            (
+                "!so café & C++",
+                "https://stackoverflow.com/search?q=caf%C3%A9%20%26%20C%2B%2B",
+            ),
+            ("!unknown a&b+c", "https://duckduckgo.com/?q=a%26b%2Bc"),
+            ("a&b+c", "https://duckduckgo.com/?q=a%26b%2Bc"),
+            (direct, direct),
+        ] {
+            win.execute_command(query);
+            assert_eq!(win.active_url(), expected, "executing {query}");
+
+            win.navigate("about:blank".to_string());
+            win.command_query = query.to_string();
+            let action = win.omnibar_candidates()[0].action.clone();
+            assert!(win.execute_omnibar_action(action).is_none());
+            assert_eq!(win.active_url(), expected, "selecting {query}");
+        }
     }
 
     #[test]
@@ -2762,23 +2763,58 @@ mod tests {
             .iter()
             .any(|c| matches!(c.action, OmnibarAction::SwitchTab(_))));
 
+        win.command_query = "rust & C++".to_string();
+        let cands = win.omnibar_candidates();
+        for (index, expected) in [
+            "https://duckduckgo.com/?q=rust%20%26%20C%2B%2B",
+            "https://docs.rs/releases/search?query=rust%20%26%20C%2B%2B",
+            "https://github.com/search?q=rust%20%26%20C%2B%2B",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(win
+                .execute_omnibar_action(cands[index].action.clone())
+                .is_none());
+            assert_eq!(win.active_url(), expected);
+        }
+
+        let literal = "https://example.org/it's?a=C++&b=$value#section";
+        win.navigate(literal.to_string());
+        win.command_bar_open = true;
+        let copy = win
+            .omnibar_candidates()
+            .into_iter()
+            .find(|c| c.title == "Copy URL")
+            .unwrap();
+        let item = win.execute_omnibar_action(copy.action).unwrap();
+        assert_eq!(item.text().as_deref(), Some(literal));
+        assert!(win.copied_toast);
+        assert!(!win.command_bar_open);
+
         // Execute omnibar action: NewTab
         let tabs_before = win.tabs.len();
-        win.execute_omnibar_action(OmnibarAction::NewTab);
+        assert!(win.execute_omnibar_action(OmnibarAction::NewTab).is_none());
         assert_eq!(win.tabs.len(), tabs_before + 1);
 
         // Execute omnibar action: SwitchTab(0)
-        win.execute_omnibar_action(OmnibarAction::SwitchTab(0));
+        assert!(win
+            .execute_omnibar_action(OmnibarAction::SwitchTab(0))
+            .is_none());
         assert_eq!(win.active_tab, 0);
 
         // Execute omnibar action: DuplicateTab
         let tabs_before_dup = win.tabs.len();
-        win.execute_omnibar_action(OmnibarAction::DuplicateTab);
+        assert!(win
+            .execute_omnibar_action(OmnibarAction::DuplicateTab)
+            .is_none());
         assert_eq!(win.tabs.len(), tabs_before_dup + 1);
 
         // Execute omnibar action: CloseTab
         let tabs_before_close = win.tabs.len();
-        win.execute_omnibar_action(OmnibarAction::CloseTab);
+        assert!(win
+            .execute_omnibar_action(OmnibarAction::CloseTab)
+            .is_none());
         assert_eq!(win.tabs.len(), tabs_before_close - 1);
     }
 }
