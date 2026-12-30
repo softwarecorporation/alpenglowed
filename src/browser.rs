@@ -143,28 +143,31 @@ pub fn detect_browser_engine() -> BrowserEngineStatus {
 }
 
 pub fn slugify_domain(url: &str) -> String {
-    let stripped = url
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches("www.");
-    let host = stripped.split('/').next().unwrap_or("webapp");
-    let slug: String = host
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() {
-                c.to_ascii_lowercase()
-            } else {
-                '-'
-            }
-        })
-        .collect();
-    let clean = slug.trim_matches('-').to_string();
-    if clean.is_empty() {
-        "webapp".to_string()
+    let url = url.trim();
+    let parsed = if url.contains("://") {
+        url::Url::parse(url)
     } else {
-        clean
+        url::Url::parse(&format!("https://{url}"))
+    };
+    match parsed {
+        Ok(parsed) if parsed.has_host() => webapp_slug(&parsed),
+        _ => "webapp".to_string(),
     }
+}
+
+fn webapp_slug(parsed: &url::Url) -> String {
+    // Keep the existing dash for DNS label boundaries, escaping literal dashes
+    // and the escape marker itself. Include the canonical port, not credentials.
+    let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
+    let mut slug = String::with_capacity(host.len());
+    for byte in host.bytes() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' => slug.push(char::from(byte)),
+            b'.' => slug.push('-'),
+            _ => slug.push_str(&format!("_{byte:02x}")),
+        }
+    }
+    slug
 }
 
 pub fn webapp_desktop_path(url: &str) -> PathBuf {
@@ -202,7 +205,7 @@ fn write_web_app(path: &Path, title: &str, url: &str) -> io::Result<()> {
         ));
     }
 
-    let slug = slugify_domain(url);
+    let slug = webapp_slug(&parsed);
     let title = title.replace(char::is_control, " ").replace('\\', r"\\");
     let clean_title = match title.trim() {
         "" => slug.as_str(),
@@ -389,7 +392,7 @@ pub fn parse_html_to_page(url: &str, html: &str) -> InternalBrowserPage {
         blocks = curated_blocks_for_url(url);
     }
     let links = extract_page_links(url, html);
-    let webapp_installed = webapp_desktop_path(url).exists();
+    let webapp_installed = webapp_desktop_path(url).is_file();
     InternalBrowserPage {
         url: url.to_string(),
         title,
@@ -433,7 +436,7 @@ pub fn load_internal_page(url: &str) -> InternalBrowserPage {
         title: domain_title(&normalized),
         summary_blocks: curated_blocks_for_url(&normalized),
         links: default_quicklinks(),
-        webapp_installed: webapp_desktop_path(&normalized).exists(),
+        webapp_installed: webapp_desktop_path(&normalized).is_file(),
         status_banner: None,
     }
 }
@@ -1009,6 +1012,7 @@ pub struct StandaloneBrowserWindow {
     pub url_input: String,
     pub zoom: f64,
     pub copied_toast: bool,
+    install_error: Option<io::Error>,
     pub focus_handle: Option<FocusHandle>,
 }
 
@@ -1054,6 +1058,7 @@ impl StandaloneBrowserWindow {
             url_input: String::new(),
             zoom: 1.0,
             copied_toast: false,
+            install_error: None,
             focus_handle,
         }
     }
@@ -1081,6 +1086,7 @@ impl StandaloneBrowserWindow {
         self.editing_url = false;
         self.dismiss_command_bar();
         self.copied_toast = false;
+        self.install_error = None;
     }
 
     // WebKit is reporting a destination, not asking us to load it. In particular,
@@ -1103,6 +1109,7 @@ impl StandaloneBrowserWindow {
             tab.url = url.clone();
             if tab.is_active {
                 self.copied_toast = false;
+                self.install_error = None;
             }
             self.record_visit(url);
         }
@@ -1142,12 +1149,14 @@ impl StandaloneBrowserWindow {
             self.editing_url = false;
             self.dismiss_command_bar();
             self.copied_toast = false;
+            self.install_error = None;
         }
     }
 
     fn toggle_url_editing(&mut self) {
         self.editing_url = !self.editing_url;
         if self.editing_url {
+            self.install_error = None;
             self.dismiss_command_bar();
             self.url_input = self.active_url();
         }
@@ -1159,8 +1168,20 @@ impl StandaloneBrowserWindow {
         self.command_selected = 0;
     }
 
+    fn handle_escape(&mut self) -> bool {
+        if self.command_bar_open {
+            self.dismiss_command_bar();
+        } else if self.editing_url {
+            self.editing_url = false;
+        } else {
+            return self.install_error.take().is_some();
+        }
+        true
+    }
+
     fn toggle_command_bar(&mut self) {
         self.editing_url = false;
+        self.install_error = None;
         self.command_bar_open = !self.command_bar_open;
     }
 
@@ -1500,7 +1521,9 @@ impl StandaloneBrowserWindow {
             OmnibarAction::DuplicateTab => self.new_tab(Some(self.active_url())),
             OmnibarAction::CloseTab => self.close_tab(self.active_tab),
             OmnibarAction::InstallWebApp => {
-                let _ = install_web_app(&self.active_url(), &self.active_url());
+                let url = self.active_url();
+                self.copied_toast = false;
+                self.install_error = install_web_app(&url, &url).err();
             }
         }
         None
@@ -1666,11 +1689,7 @@ impl Render for StandaloneBrowserWindow {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &BrowserEscape, _, cx| {
-                if this.command_bar_open {
-                    this.dismiss_command_bar();
-                    cx.notify();
-                } else if this.editing_url {
-                    this.editing_url = false;
+                if this.handle_escape() {
                     cx.notify();
                 }
             }))
@@ -1785,19 +1804,10 @@ impl Render for StandaloneBrowserWindow {
                     }
                 }
 
-                if key == "escape" {
-                    if this.command_bar_open {
-                        this.dismiss_command_bar();
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
-                    if this.editing_url {
-                        this.editing_url = false;
-                        cx.notify();
-                        cx.stop_propagation();
-                        return;
-                    }
+                if key == "escape" && this.handle_escape() {
+                    cx.notify();
+                    cx.stop_propagation();
+                    return;
                 }
 
                 if this.editing_url {
@@ -1870,7 +1880,39 @@ impl Render for StandaloneBrowserWindow {
                 }
             }))
             // 1. Slim 38px Safari Compact Mode Tab Chips Bar
-            .child(
+            // Keep errors in the chrome: the native view covers the viewport on macOS.
+            .child(if let Some(error) = &self.install_error {
+                div()
+                    .w_full()
+                    .h(px(38.))
+                    .px(px(12.))
+                    .when(cfg!(target_os = "macos"), |bar| bar.pl(px(82.)))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(0xf87171))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .line_height(px(15.))
+                            .child(format!("Could not install web app: {error}")),
+                    )
+                    .child(
+                        div()
+                            .id("dismiss-webapp-install-error")
+                            .flex_shrink_0()
+                            .text_color(rgb(TC_TEXT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.install_error = None;
+                                cx.notify();
+                            }))
+                            .child("Dismiss"),
+                    )
+            } else {
                 div()
                     .w_full()
                     .h(px(38.))
@@ -1951,7 +1993,8 @@ impl Render for StandaloneBrowserWindow {
                                         .flex()
                                         .items_center()
                                         .gap(px(7.))
-                                        .child(icons::sf_icon(SfSymbol::LockFill, 10.0, 0x34d399))
+                                        // No native transport-security verdict is available.
+                                        .child(icons::sf_icon(SfSymbol::Globe, 10.0, TC_TEXT_DIM))
                                         .when(self.editing_url, |chip| {
                                             chip.child(
                                                 div()
@@ -2205,8 +2248,8 @@ impl Render for StandaloneBrowserWindow {
                                             .child(format!("{COMMAND_KEY}K")),
                                     ),
                             ),
-                    ),
-            )
+                    )
+            })
             // 2. Full-Bleed Edge-to-Edge Webview Viewport (0px Bezels!)
             .child(
                 div()
@@ -2551,7 +2594,7 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let dir = root.join("applications");
-        let path = dir.join("test.desktop");
+        let path = dir.join(webapp_desktop_path(url).file_name().unwrap());
         let result = write_web_app(&path, title, url);
         let created = dir.exists();
         let content = result.and_then(|()| std::fs::read_to_string(path));
@@ -2571,6 +2614,35 @@ mod tests {
 
         let fallback = test_web_app("\t ", "https://docs.rs/gpui").unwrap();
         assert!(fallback.contains("\nName=docs-rs\n"));
+    }
+
+    #[test]
+    fn web_app_launchers_keep_distinct_hosts_and_ports_separate() {
+        let mut paths = std::collections::HashSet::new();
+        for url in [
+            "https://foo-bar.example",
+            "https://foo.bar.example",
+            "https://foo_2dbar.example",
+            "https://www.foo.bar.example",
+            "https://foo.bar.example:8443",
+        ] {
+            let path = webapp_desktop_path(url);
+            let id = path.file_stem().unwrap().to_str().unwrap();
+            let entry = test_web_app("Example", url).unwrap();
+            assert!(entry.contains(&format!("\nStartupWMClass={id}\n")), "{url}");
+            assert!(paths.insert(path), "duplicate launcher for {url}");
+        }
+    }
+
+    #[test]
+    fn web_app_identity_uses_the_canonical_host_not_the_rest_of_the_url() {
+        let path = webapp_desktop_path("https://foo.bar.example");
+        for url in [
+            "https://user@FOO.BAR.EXAMPLE:443/path",
+            "https://foo.bar.example?query=1#section",
+        ] {
+            assert_eq!(webapp_desktop_path(url), path);
+        }
     }
 
     #[test]
@@ -2622,6 +2694,23 @@ mod tests {
                 "{url:?}"
             );
         }
+    }
+
+    #[test]
+    fn failed_install_keeps_the_error_after_closing_the_command_bar() {
+        let mut win = StandaloneBrowserWindow::new(Some("file:///tmp/page".into()));
+        assert!(win.execute_omnibar_action(OmnibarAction::CopyUrl).is_some());
+        win.command_bar_open = true;
+        assert!(win
+            .execute_omnibar_action(OmnibarAction::InstallWebApp)
+            .is_none());
+        assert!(!win.command_bar_open);
+        assert!(!win.copied_toast);
+        let error = win.install_error.as_ref().unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("HTTP(S)"));
+        assert!(win.handle_escape());
+        assert!(win.install_error.is_none());
     }
 
     #[test]
