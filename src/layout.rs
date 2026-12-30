@@ -436,7 +436,7 @@ impl NiriColumn {
         self.window_ids
             .iter()
             .filter_map(move |&id| find(root, id))
-            .filter(|window| !window.floating)
+            .filter(|window| !window.is_floating())
     }
 
     fn pixel_width(&self, inner_width: f32) -> f32 {
@@ -500,6 +500,8 @@ struct WindowNode {
     title: String,
     detail: String,
     floating: bool,
+    // Fullscreen overrides the view, leaving the normal placement and snap restore point intact.
+    fullscreen: bool,
     cycle_memory: Option<WindowCycleRecord>,
     x: f32,
     y: f32,
@@ -508,6 +510,21 @@ struct WindowNode {
 }
 
 impl WindowNode {
+    fn is_floating(&self) -> bool {
+        self.fullscreen || self.floating
+    }
+
+    fn fitted_rect(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        if self.fullscreen {
+            return (0., 0., w, h);
+        }
+        let width = self.width.min(w);
+        let height = self.height.min(h);
+        let x = self.x.clamp(0., w - width);
+        let y = self.y.clamp(0., h - height);
+        (x, y, width, height)
+    }
+
     // Manual edits interrupt cycling but keep the placement from before the first snap.
     fn interrupt_snap_cycle(&mut self) {
         if let Some(memory) = &mut self.cycle_memory {
@@ -516,6 +533,7 @@ impl WindowNode {
     }
 
     fn set_floating(&mut self, floating: bool) {
+        self.fullscreen = false;
         if self.floating != floating {
             self.interrupt_snap_cycle();
             self.floating = floating;
@@ -571,6 +589,7 @@ impl LayoutState {
                                         title: "Workspace".to_string(),
                                         detail: "Ready".to_string(),
                                         floating: false,
+                                        fullscreen: false,
                                         cycle_memory: None,
                                         x: 72.,
                                         y: 72.,
@@ -585,6 +604,7 @@ impl LayoutState {
                                         title: "Shell".to_string(),
                                         detail: "Ready".to_string(),
                                         floating: false,
+                                        fullscreen: false,
                                         cycle_memory: None,
                                         x: 112.,
                                         y: 112.,
@@ -602,6 +622,7 @@ impl LayoutState {
                             title: "Scratch".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            fullscreen: false,
                             cycle_memory: None,
                             x: 100.,
                             y: 100.,
@@ -616,6 +637,7 @@ impl LayoutState {
                             title: "Inspector".to_string(),
                             detail: "Ready".to_string(),
                             floating: true,
+                            fullscreen: false,
                             cycle_memory: None,
                             x: 920.,
                             y: 120.,
@@ -657,6 +679,7 @@ impl LayoutState {
                             title: "Workspace".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            fullscreen: false,
                             cycle_memory: None,
                             x: 72.,
                             y: 72.,
@@ -671,6 +694,7 @@ impl LayoutState {
                             title: "Scratch".to_string(),
                             detail: "Ready".to_string(),
                             floating: false,
+                            fullscreen: false,
                             cycle_memory: None,
                             x: 100.,
                             y: 100.,
@@ -853,7 +877,7 @@ impl LayoutState {
     pub fn summary(&self) -> String {
         let mut windows = Vec::new();
         self.collect(&self.root, &mut windows);
-        let floating = windows.iter().filter(|window| window.floating).count();
+        let floating = windows.iter().filter(|window| window.is_floating()).count();
         let tiled = windows.len().saturating_sub(floating);
         format!("{tiled} tiled {floating} floating")
     }
@@ -1053,7 +1077,7 @@ impl LayoutState {
         }
         self.columns.retain(|col| !col.window_ids.is_empty());
 
-        for window in windows.into_iter().filter(|w| !w.floating) {
+        for window in windows.into_iter().filter(|w| !w.is_floating()) {
             let id = window.id;
             if !self.columns.iter().any(|c| c.window_ids.contains(&id)) {
                 self.columns.push(NiriColumn {
@@ -1065,7 +1089,7 @@ impl LayoutState {
     }
 
     fn focused_column_index(&self) -> Option<usize> {
-        if self.find(self.focused)?.floating {
+        if self.find(self.focused)?.is_floating() {
             return None;
         }
         self.columns
@@ -1328,6 +1352,7 @@ impl LayoutState {
         let w = self.workarea_width.max(320.0);
         let h = self.workarea_height.max(240.0);
         if let Some(window) = find_mut(&mut self.root, self.focused) {
+            window.fullscreen = false;
             window.floating = true;
             window.width = (w * fw).round().clamp(180.0, w);
             window.height = (h * fh).round().clamp(140.0, h);
@@ -1339,7 +1364,9 @@ impl LayoutState {
 
     fn restore_focused(&mut self) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if let Some(rec) = window.cycle_memory.take() {
+            if window.fullscreen {
+                window.fullscreen = false;
+            } else if let Some(rec) = window.cycle_memory.take() {
                 window.floating = rec.restore_floating;
                 window.x = rec.restore_rect.0;
                 window.y = rec.restore_rect.1;
@@ -1442,33 +1469,21 @@ impl LayoutState {
     }
 
     fn toggle_fullscreen_focused(&mut self) {
-        let w = self.workarea_width.max(320.0);
-        let h = self.workarea_height.max(240.0);
         if let Some(window) = find_mut(&mut self.root, self.focused) {
-            let is_full = window.floating
-                && (window.width - w).abs() < 2.0
-                && (window.height - h).abs() < 2.0;
-            if is_full {
-                window.set_floating(false);
-                window.set_position(72., 72.);
-                window.set_size(420., 280.);
-                window.detail = "Exited Fullscreen".to_string();
+            window.interrupt_snap_cycle();
+            window.fullscreen = !window.fullscreen;
+            window.detail = if window.fullscreen {
+                "Fullscreen".to_string()
             } else {
-                window.set_floating(true);
-                window.set_position(0., 0.);
-                window.set_size(w, h);
-                window.detail = "Fullscreen".to_string();
-            }
+                "Exited Fullscreen".to_string()
+            };
         }
     }
 
     fn move_focused(&mut self, dx: i32, dy: i32) {
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if window.floating {
-                window.set_position(
-                    (window.x + dx as f32 * 48.).max(16.),
-                    (window.y + dy as f32 * 48.).max(16.),
-                );
+        if let Some(window) = self.find(self.focused) {
+            if window.is_floating() {
+                self.nudge_focused(dx as f32 * 48., dy as f32 * 48.);
             } else {
                 swap_focused(&mut self.root, self.focused, dx, dy);
             }
@@ -1482,27 +1497,41 @@ impl LayoutState {
 
     fn toggle_float(&mut self) {
         if let Some(window) = find_mut(&mut self.root, self.focused) {
-            window.set_floating(!window.floating);
+            window.set_floating(!window.is_floating());
+        }
+    }
+
+    fn edit_floating_focused(&mut self, edit: impl FnOnce(&mut WindowNode)) {
+        if let Some(window) =
+            find_mut(&mut self.root, self.focused).filter(|w| w.floating && !w.fullscreen)
+        {
+            // An explicit edit starts at the visible bounds and commits only what fits.
+            let fit = |w: &mut WindowNode| {
+                (w.x, w.y, w.width, w.height) =
+                    w.fitted_rect(self.workarea_width, self.workarea_height);
+            };
+            fit(window);
+            edit(window);
+            fit(window);
         }
     }
 
     fn nudge_focused(&mut self, dx: f32, dy: f32) {
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if window.floating {
-                window.set_position((window.x + dx).max(16.), (window.y + dy).max(16.));
-            }
-        }
+        self.edit_floating_focused(|window| {
+            window.set_position(
+                (window.x + dx).max(window.x.min(16.)),
+                (window.y + dy).max(window.y.min(16.)),
+            );
+        });
     }
 
     fn resize_floating_focused(&mut self, dw: f32, dh: f32) {
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if window.floating {
-                window.set_size(
-                    (window.width + dw).max(240.),
-                    (window.height + dh).max(180.),
-                );
-            }
-        }
+        self.edit_floating_focused(|window| {
+            window.set_size(
+                (window.width + dw).max(240.),
+                (window.height + dh).max(180.),
+            );
+        });
     }
 
     fn resize_focused(&mut self, delta: f32) {
@@ -1523,16 +1552,15 @@ impl LayoutState {
 
     fn window_view(&self, window: &WindowNode) -> LayoutWindowView {
         // Fit the visible pane without losing its placement on a larger display.
-        let width = window.width.min(self.workarea_width);
-        let height = window.height.min(self.workarea_height);
+        let (x, y, width, height) = window.fitted_rect(self.workarea_width, self.workarea_height);
         LayoutWindowView {
             id: window.id,
             title: window.title.clone(),
             detail: window.detail.clone(),
-            floating: window.floating,
+            floating: window.is_floating(),
             focused: window.id == self.focused,
-            x: window.x.clamp(0., self.workarea_width - width),
-            y: window.y.clamp(0., self.workarea_height - height),
+            x,
+            y,
             width,
             height,
         }
@@ -1769,6 +1797,7 @@ fn split_window(node: &mut Node, id: usize, axis: Axis, new_id: usize, title: St
                             title,
                             detail: "Ready".to_string(),
                             floating: false,
+                            fullscreen: false,
                             cycle_memory: None,
                             x: 72. + new_id as f32 * 20.,
                             y: 72. + new_id as f32 * 20.,
@@ -1931,11 +1960,9 @@ fn resize_focused(node: &mut Node, focused: usize, delta: f32) -> bool {
     match node {
         Node::Window(_) => false,
         Node::Container(container) => {
-            if let Some(index) = container
-                .children
-                .iter()
-                .position(|child| contains_window(&child.node, focused))
-            {
+            if let Some(index) = container.children.iter().position(|child| {
+                find(&child.node, focused).is_some_and(|window| !window.fullscreen)
+            }) {
                 if container.children.len() > 1 {
                     let target = container.children[index].grow + delta;
                     let sibling = neighbor_index(container.children.len(), index);
@@ -2090,6 +2117,90 @@ mod tests {
         assert_eq!(layout.summary(), "1 tiled 1 floating");
     }
 
+    fn focused_placement(layout: &LayoutState) -> (bool, f32, f32, f32, f32) {
+        let pane = layout.focused_window().unwrap();
+        (pane.floating, pane.x, pane.y, pane.width, pane.height)
+    }
+
+    #[test]
+    fn fullscreen_should_restore_tiled_and_floating_panes_independently() {
+        let mut layout = LayoutState::demo();
+        layout.focus_window(4);
+        let inspector = focused_placement(&layout);
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        assert_eq!(focused_placement(&layout), (true, 0., 0., 1440., 900.));
+        layout.set_focused_window_content("Surface", "updated");
+
+        layout.focus_window(3);
+        let shell = focused_placement(&layout);
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        assert_eq!(layout.summary(), "2 tiled 2 floating");
+        assert_eq!(layout.compute_geometries(&WindowMode::NiriStrip).len(), 4);
+
+        layout.focus_window(4);
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        assert_eq!(focused_placement(&layout), inspector);
+        assert_eq!(layout.focused_title(), "Surface");
+        layout.focus_window(3);
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        assert_eq!(focused_placement(&layout), shell);
+    }
+
+    #[test]
+    fn fullscreen_should_not_move_or_resize_the_underlying_panes() {
+        let mut layout = LayoutState::demo();
+        let geometry = |layout: &LayoutState| {
+            layout
+                .compute_geometries(&WindowMode::Tiling)
+                .into_iter()
+                .map(|pane| (pane.id, pane.x, pane.y, pane.width, pane.height))
+                .collect::<Vec<_>>()
+        };
+        let before = geometry(&layout);
+        for id in [3, 4] {
+            layout.focus_window(id);
+            layout.apply(&LayoutAction::ToggleFullscreen);
+            layout.apply(&LayoutAction::MoveRight);
+            layout.apply(&LayoutAction::ContractWindow);
+            layout.apply(&LayoutAction::GrowFocused);
+            layout.apply(&LayoutAction::ToggleFullscreen);
+        }
+        assert_eq!(geometry(&layout), before);
+    }
+
+    #[test]
+    fn fullscreen_should_track_the_workarea_even_when_starting_maximized() {
+        let mut layout = LayoutState::new();
+        layout.set_workarea(1000., 600.);
+        let original = focused_placement(&layout);
+        layout.apply(&LayoutAction::Maximize);
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        assert_eq!(focused_placement(&layout), (true, 0., 0., 1000., 600.));
+        layout.set_workarea(1200., 800.);
+        assert_eq!(focused_placement(&layout), (true, 0., 0., 1200., 800.));
+
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        assert_eq!(focused_placement(&layout), (true, 0., 0., 1000., 600.));
+        layout.apply(&LayoutAction::Restore);
+        assert_eq!(focused_placement(&layout), original);
+    }
+
+    #[test]
+    fn snap_should_replace_fullscreen_and_restore_should_exit_fullscreen_first() {
+        let mut layout = LayoutState::demo();
+        layout.focus_window(4);
+        let original = focused_placement(&layout);
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        layout.apply(&LayoutAction::SnapRightHalf);
+        assert_eq!(focused_placement(&layout), (true, 720., 0., 720., 900.));
+
+        layout.apply(&LayoutAction::ToggleFullscreen);
+        layout.apply(&LayoutAction::Restore);
+        assert_eq!(focused_placement(&layout), (true, 720., 0., 720., 900.));
+        layout.apply(&LayoutAction::Restore);
+        assert_eq!(focused_placement(&layout), original);
+    }
+
     #[test]
     fn close_focused_should_keep_at_least_one_window() {
         let mut layout = LayoutState::new();
@@ -2132,6 +2243,35 @@ mod tests {
         }
         layout.set_workarea(1440., 900.);
         assert_eq!(layout.focused_window(), Some(original));
+    }
+
+    #[test]
+    fn floating_edits_start_at_the_visible_edges_and_keep_the_result() {
+        let mut layout = LayoutState::demo();
+        layout.focus_window(4);
+        layout.set_workarea(1000., 400.);
+        layout.apply(&LayoutAction::NudgeLeft);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!((pane.x, pane.y), (596., 80.));
+        layout.apply(&LayoutAction::MoveUp);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!((pane.x, pane.y), (596., 32.));
+
+        layout.set_workarea(320., 240.);
+        layout.apply(&LayoutAction::ContractWindow);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!(
+            (pane.x, pane.y, pane.width, pane.height),
+            (0., 0., 280., 212.)
+        );
+        layout.apply(&LayoutAction::MoveRight);
+        layout.apply(&LayoutAction::ExpandWindow);
+        layout.set_workarea(1440., 900.);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!(
+            (pane.x, pane.y, pane.width, pane.height),
+            (0., 0., 320., 240.)
+        );
     }
 
     #[test]
