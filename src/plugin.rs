@@ -2656,7 +2656,7 @@ fn calculator_output(mut command: Command, expr: &str, timeout: Duration) -> Opt
 }
 
 fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
-    use num::{BigInt, BigRational as Number, Integer, Signed, ToPrimitive, Zero};
+    use num::{BigInt, BigRational as Number, Integer, One, Signed, ToPrimitive, Zero};
 
     type CalcResult = Result<Number, CalcError>;
 
@@ -2683,6 +2683,15 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             b'/' if !rhs.is_zero() => lhs / rhs,
             b'%' if !rhs.is_zero() => lhs % rhs,
             b'^' if lhs.is_zero() && rhs.is_negative() => return Err(CalcError::Limit),
+            b'^' if rhs.is_zero() => Number::one(),
+            b'^' if lhs.is_zero() || lhs.is_one() => lhs,
+            b'^' if rhs.is_integer() && lhs == -Number::one() => {
+                if rhs.numer().is_odd() {
+                    lhs
+                } else {
+                    -lhs
+                }
+            }
             b'^' if rhs.is_integer() => {
                 let power = rhs.numer().to_i32().ok_or(CalcError::Limit)?;
                 if width(&lhs) * u64::from(power.unsigned_abs()) > MAX_BITS {
@@ -2694,7 +2703,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 // Approximate only the fractional power, then keep that value
                 // exactly through later cancellation, division and remainders.
                 let power = as_float(&lhs)?.powf(as_float(&rhs)?);
-                if power == 0.0 && !lhs.is_zero() {
+                if power == 0.0 {
                     return Err(CalcError::Limit);
                 }
                 Number::from_float(power).ok_or(CalcError::Limit)?
@@ -3598,6 +3607,12 @@ mod tests {
             ("4^-0.5+1", "1.5"),
             ("2^-1+1", "1.5"),
             ("2^(-2/2)-0.5", "0"),
+            ("0^0", "1"),
+            ("0^4097", "0"),
+            ("1^-4294967297", "1"),
+            ("(-1)^4097", "-1"),
+            ("(-1)^-4294967296", "1"),
+            ("(-1)^-4294967297", "-1"),
         ] {
             let value = calc(expr, |_| panic!("{expr} reached bc")).unwrap();
             assert_eq!(value, expected, "{expr}");
