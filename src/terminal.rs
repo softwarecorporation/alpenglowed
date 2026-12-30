@@ -103,21 +103,28 @@ __ag_next() {
         # the wrapper so a stray } cannot close our own group. -v tells us
         # whether the parser reached the next line before rejecting input.
         until command printf '{ :\n%s\n}\n' "$__ag_source" | command -p sh -n 2>/dev/null; do
-            # Bash can read the marker inside an unfinished $(...) without
-            # echoing it. Only the syntax probe needs a predictable locale.
-            __ag_check=$(command printf '%s\n# %s\n' "$__ag_source" "$__ag_token" | LC_ALL=C command -p sh -nv 2>&1)
-            case "$__ag_check" in
-                *"$__ag_token"*|*": unexpected EOF while looking for matching "*)
-                    if ! __ag_more=$(__ag_document); then
-                        IFS= read -r __ag_more <&7 || exit 2
-                    fi
-                    __ag_source="$__ag_source$__ag_newline$__ag_more" ;;
+            __ag_trace=$(command printf '%s\n# %s\n' "$__ag_source" "$__ag_token" | command -p sh -nv 2>&1)
+            case "$__ag_trace" in
+                *"$__ag_token"*) ;;
                 *)
-                    command printf '%s\n' "$__ag_check" >&2
-                    __ag_status=2
-                    __ag_finish "$__ag_status"
-                    return 1 ;;
+                    # Bash can read the marker inside an unfinished $(...) without
+                    # echoing it. Only the syntax probe needs a predictable locale.
+                    # Match the message just after "sh: line N: ", not source
+                    # echoed by -v or quoted later in a syntax error.
+                    __ag_error=$(command printf '%s\n' "$__ag_source" | LC_ALL=C command -p sh -n 2>&1)
+                    case "${__ag_error#*: *: }" in
+                        "unexpected EOF while looking for matching "*) ;;
+                        *)
+                            command printf '%s\n' "$__ag_error" >&2
+                            __ag_status=2
+                            __ag_finish "$__ag_status"
+                            return 1 ;;
+                    esac ;;
             esac
+            if ! __ag_more=$(__ag_document); then
+                IFS= read -r __ag_more <&7 || exit 2
+            fi
+            __ag_source="$__ag_source$__ag_newline$__ag_more"
         done
         return 0
     fi
@@ -1718,6 +1725,7 @@ mod tests {
     #[test]
     fn syntax_errors_end_the_block_but_open_constructs_read_more_input() {
         let console = console();
+        let misleading = "echo ) # : unexpected EOF while looking for matching foo";
         for line in [
             "}",
             "if true; then",
@@ -1727,16 +1735,21 @@ mod tests {
             "echo $(",
             "printf hi",
             ")",
+            misleading,
             "echo next",
         ] {
             console.write(line);
         }
-        let blocks = wait_for(&console, |blocks| blocks.len() == 4);
-        assert_eq!(blocks[3].exit_code, Some(2));
-        assert_eq!(blocks[2].output, ["two", "lines"]);
-        assert_eq!(blocks[1].command, "echo $(");
-        assert_eq!(blocks[1].exit_code, Some(0));
-        assert_eq!(blocks[1].output, ["hi"]);
+        let blocks = wait_for(&console, |blocks| blocks.len() == 5);
+        assert_eq!(blocks[4].exit_code, Some(2));
+        assert_eq!(blocks[3].output, ["two", "lines"]);
+        assert_eq!(blocks[2].command, "echo $(");
+        assert_eq!(blocks[2].exit_code, Some(0));
+        assert_eq!(blocks[2].output, ["hi"]);
+        assert_eq!(blocks[1].command, misleading);
+        assert_eq!(blocks[1].exit_code, Some(2));
+        assert_eq!(blocks[0].command, "echo next");
+        assert_eq!(blocks[0].exit_code, Some(0));
         assert_eq!(blocks[0].output, ["next"]);
     }
 
