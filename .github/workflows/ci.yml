@@ -5,6 +5,18 @@ on:
   pull_request:
 
 jobs:
+  native-browser:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test the AppKit browser and shell integration
+        run: |
+          export SDKROOT="$(xcrun --show-sdk-path)"
+          export BINDGEN_EXTRA_CLANG_ARGS="-isysroot $SDKROOT"
+          cargo test --locked -p alpenglowed --features crepuscularity-gpui/runtime-shaders
+
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -29,7 +41,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p target/graphical-smoke
-          timeout -k 5s 90s xvfb-run -a -e target/graphical-smoke/xvfb.log \
+          timeout -k 5s 150s xvfb-run -a -e target/graphical-smoke/xvfb.log \
             -s '-screen 0 1440x900x24 -dpi 96 -noreset' \
             python3 -u scripts/smoke-graphical.py 2>&1 | tee target/graphical-smoke/run.log
       - uses: actions/upload-artifact@v4

@@ -65,7 +65,8 @@ def smoke(phase, runtime, cleanup):
                ALPENGLOWED_MODE="tiling", ALPENGLOWED_ROLE="desktop", RUST_LOG="info",
                LIBGL_ALWAYS_SOFTWARE="1", GALLIUM_DRIVER="llvmpipe", WINIT_X11_SCALE_FACTOR="1")
     for key in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "RESOURCE_NAME", "ZED_HEADLESS",
-                "ALPENGLOWED_INSTALLER_TARGET", "ALPENGLOWED_BROWSER_CMD_BAR"):
+                "ALPENGLOWED_INSTALLER_TARGET", "ALPENGLOWED_BROWSER_CMD_BAR",
+                "ALPENGLOWED_TERMINAL_DEMO"):
         env.pop(key, None)
     children = []
 
@@ -119,43 +120,82 @@ def smoke(phase, runtime, cleanup):
         subprocess.run(["import", "-silent", "-window", window, image], check=True, timeout=4)
         return subprocess.check_output(["convert", image, "-depth", "8", "rgb:-"], timeout=4)
 
-    if phase in ("desktop", "launcher", "browser"):
+    if phase != "layout":
         icd = next(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
         env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd))
+        launcher = [b"alpenglowed-desktop", b"alpenglowed-launcher"]
         args, app_ids = {
             "desktop": (["--open-settings", "--demo-layout"], [b"alpenglowed-desktop", b"alpenglowed-settings"]),
-            "launcher": (["--query=!shrug"], [b"alpenglowed-desktop", b"alpenglowed-launcher"]),
+            "launcher": (["--query=!shrug"], launcher),
+            "share": ([], launcher),
+            "search": ([], launcher),
+            "capture": (["--query=>' sleep 1; printf %s%s aur ora"], launcher),
+            "terminal": (["--standalone-terminal"], [b"alpenglowed-terminal"]),
             "browser": (["--browser"], [b"alpenglowed-browser"]),
         }[phase]
+        env.update(ALPENGLOWED_SHOW_APP_MENU="1" if phase in ("share", "search") else "0",
+                   ALPENGLOWED_SHOW_ACTIONS="0")
         start(phase + "-gpui", "target/debug/alpenglowed", *args)
         log = OUT / f"{phase}-gpui.log"
 
         def capture(step, index):
             wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, app_ids), "painted", 20)
 
+        def keys(*names):
+            subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "--delay", "90", *names],
+                           check=True, timeout=5)
+
         if phase == "browser":
             capture("browser", 0)
             initial = frame("browser")
             # Prove the client receives keyboard input before checking disabled controls.
-            subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "ctrl+k"], check=True, timeout=5)
+            keys("ctrl+k")
             wait("command bar", lambda: frame("browser-commands") != initial, True)
-            subprocess.run(["xdotool", "key", "--delay", "100", "Escape", "ctrl+equal", "ctrl+Left",
-                            "ctrl+Right", "ctrl+r"], check=True, timeout=5)
+            keys("Escape", "ctrl+equal", "ctrl+Left", "ctrl+Right", "ctrl+r")
             wait("no simulated zoom or navigation", lambda: frame("browser-restored") == initial, True)
             return
 
-        if phase == "launcher":
-            capture("launcher", 1)
-            subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "Return"], check=True, timeout=5)
+        if phase == "terminal":
+            capture("terminal-start", 0)
+            keys(*"sleep", "space", "1", "semicolon", *"uname", "Return")
+            time.sleep(1.5)
+            capture("terminal-result", 0)
+            terminal_result = frame("terminal-result")
+            keys(*"exit", "Return")
+            wait("shell exited", lambda: frame("terminal-exit") != terminal_result, True)
+            capture("terminal-exit", 0)
+            return
+
+        if phase == "capture":
+            capture("capture-query", 1)
+            keys("Return")
+            # The output is a single word that does not appear in the input. No further keypress.
+            time.sleep(1.5)
+            capture("capture-result", 1)
+            return
+
+        if phase in ("share", "search"):
+            capture(f"{phase}-app-menu", 1)
+            keys("Down", "Down", "Return")
+            capture(f"{phase}-quicklinks", 1)
+            if phase == "search":
+                keys("Down", "Return")
+                app_ids = [*launcher, b"alpenglowed-browser"]
+                capture("search-result", 2)
+                return
+            keys("s", "h", "a", "r", "e")
+        if phase in ("launcher", "share"):
+            capture(phase, 1)
+            keys("Return")
             wait("copied", lambda: b".set_selection(" in log.read_bytes(), True)
             # Paste into a different Wayland client, not GPUI's own cached selection.
             pasted = Path(runtime) / "pasted"
-            start("paste", "foot", "-a", "smoke-paste", "-o", "csd.preferred=none",
+            start(f"{phase}-paste", "foot", "-a", "smoke-paste", "-o", "csd.preferred=none",
                   "sh", "-c", 'stty raw -echo && exec cat > "$1"', "sh", pasted)
             wait("paste-ready", lambda: pasted.exists() and b".selection(wl_data_offer" in
-                 (OUT / "paste.log").read_bytes(), True)
-            subprocess.run(["xdotool", "key", "ctrl+shift+v"], check=True, timeout=5)
-            wait("pasted", pasted.read_bytes, "¯\\_(ツ)_/¯".encode())
+                 (OUT / f"{phase}-paste.log").read_bytes(), True)
+            keys("ctrl+shift+v")
+            wait("pasted", pasted.read_bytes, b"https://docs.rs" if phase == "share" else "¯\\_(ツ)_/¯".encode())
             return
 
         # Settings must come forward on its own, not because the test raised it.
@@ -207,7 +247,7 @@ def smoke(phase, runtime, cleanup):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for phase in ("layout", "desktop", "launcher", "browser"):
+    for phase in ("layout", "desktop", "launcher", "browser", "share", "search", "capture", "terminal"):
         with tempfile.TemporaryDirectory(dir="/tmp") as runtime, ExitStack() as cleanup:
             try:
                 smoke(phase, runtime, cleanup)
@@ -226,3 +266,18 @@ if __name__ == "__main__":
     browser = screen_words("browser", "23%")
     if not {"rendering", "not", "implemented"} <= browser:
         raise RuntimeError(f"missing Linux browser notice: {sorted(browser)}")
+    commands = screen_words("browser-commands", "23%")
+    if not {"switch", "tabs"} <= commands:
+        raise RuntimeError(f"missing browser command picker: {sorted(commands)}")
+    search = screen_words("search-result", "23%")
+    if "duckduckgo" not in search:
+        raise RuntimeError(f"Enter did not open the selected search engine: {sorted(search)}")
+    output = screen_words("capture-result")
+    if "aurora" not in output:
+        raise RuntimeError(f"missing delayed shell output: {sorted(output)}")
+    terminal = screen_words("terminal-result")
+    if "linux" not in terminal or "linux" in screen_words("terminal-start"):
+        raise RuntimeError(f"standalone shell did not paint uname output: {sorted(terminal)}")
+    exited = screen_words("terminal-exit")
+    if not {"shell", "exited"} <= exited:
+        raise RuntimeError(f"missing shell exit message: {sorted(exited)}")
