@@ -24,6 +24,15 @@ pub enum DispatchError {
     Unconfirmed(String),
 }
 
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotHandled(reason) => f.write_str(reason),
+            Self::Unconfirmed(reason) => write!(f, "action not confirmed: {reason}"),
+        }
+    }
+}
+
 /// Sends `request` to the compositor and waits for its verdict. The
 /// compositor answers `ok` only when it actually handled the request, so a
 /// request it does not implement comes back as an error instead of a
