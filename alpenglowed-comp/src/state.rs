@@ -376,13 +376,12 @@ pub fn compute_window_rects(
         return Vec::new();
     }
     let (wx, wy, ww, wh) = workarea;
+    let gap = gap.max(0);
+    let inset = |span: i32, slots: i32| gap.min((span - slots).max(0) / 2);
     let inset_area = || {
-        (
-            wx + gap,
-            wy + gap,
-            (ww - gap * 2).max(120),
-            (wh - gap * 2).max(90),
-        )
+        let dx = inset(ww, 1);
+        let dy = inset(wh, 1);
+        (wx + dx, wy + dy, (ww - dx * 2).max(1), (wh - dy * 2).max(1))
     };
 
     match mode {
@@ -412,24 +411,28 @@ pub fn compute_window_rects(
             } else {
                 32
             };
-            let w = (inner_w * 3 / 4).max(320);
-            let h = (inner_h * 3 / 4).max(240);
+            let w = (inner_w * 3 / 4).max(320).min(inner_w);
+            let h = (inner_h * 3 / 4).max(240).min(inner_h);
             (0..count)
                 .map(|i| {
-                    let offset = (i as i32) * step;
-                    (inner_x + offset, inner_y + offset, w, h)
+                    let offset = (i as i32).saturating_mul(step);
+                    (
+                        inner_x + offset.min(inner_w - w),
+                        inner_y + offset.min(inner_h - h),
+                        w,
+                        h,
+                    )
                 })
                 .collect()
         }
         CompWindowMode::Grid | CompWindowMode::Tiling => {
             let horizontal = (wx, ww, 80);
             let vertical = (wy, wh, 60);
-            let gap = gap.max(0);
             let fit_axis = |(origin, span, minimum): (i32, i32, i32), slots: usize| {
                 // Reserve a pixel per slot where possible, then shrink internal gaps
                 // before giving up the preferred window size.
                 let n = slots as i32;
-                let inset = gap.min((span - n).max(0) / 2);
+                let inset = inset(span, n);
                 let length = (span - inset * 2).max(1);
                 let spare = (length - minimum.saturating_mul(n)).max(0);
                 let spacing = gap.min(spare / (n - 1).max(1));
@@ -1426,6 +1429,22 @@ mod tests {
     }
 
     #[test]
+    fn cascades_stop_at_the_inset_edges_on_each_axis() {
+        for (mode, step) in [(CompWindowMode::Floating, 32), (CompWindowMode::Stack, 24)] {
+            let rects = compute_window_rects(mode, (0, 0, 1000, 600), 20, true, 0.5, 8);
+            assert_eq!(rects[1], (8 + step, 8 + step, 738, 438));
+            assert_eq!(rects[19], (254, 154, 738, 438));
+            for (area, last) in [
+                ((-100, 30, 200, 600), (-92, 184, 184, 438)),
+                ((-100, 30, 1000, 120), (154, 38, 738, 104)),
+                ((-100, 30, 7, 12), (-97, 35, 1, 2)),
+            ] {
+                assert_eq!(compute_window_rects(mode, area, 20, true, 0.5, 8)[19], last);
+            }
+        }
+    }
+
+    #[test]
     fn deep_tiling_stacks_share_all_pixels_in_either_orientation() {
         for (row, area, master) in [
             (true, (0, 0, 1000, 360), (8, 8, 586, 344)),
@@ -1481,7 +1500,14 @@ mod tests {
     #[test]
     fn tiny_workareas_keep_each_tile_on_a_visible_pixel() {
         let area = (-10, 3, 1, 1);
-        for mode in [CompWindowMode::Tiling, CompWindowMode::Grid] {
+        for mode in [
+            CompWindowMode::Tiling,
+            CompWindowMode::Grid,
+            CompWindowMode::Monocle,
+            CompWindowMode::Center,
+            CompWindowMode::Floating,
+            CompWindowMode::Stack,
+        ] {
             for count in [1, 8] {
                 assert_eq!(
                     compute_window_rects(mode, area, count, true, 0.5, 8),
