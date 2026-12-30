@@ -510,6 +510,14 @@ struct WindowNode {
 }
 
 impl WindowNode {
+    fn fitted_rect(&self, w: f32, h: f32) -> (f32, f32, f32, f32) {
+        let width = self.width.min(w);
+        let height = self.height.min(h);
+        let x = self.x.clamp(0., w - width);
+        let y = self.y.clamp(0., h - height);
+        (x, y, width, height)
+    }
+
     // Manual edits interrupt cycling but keep the placement from before the first snap.
     fn interrupt_snap_cycle(&mut self) {
         if let Some(memory) = &mut self.cycle_memory {
@@ -1465,12 +1473,9 @@ impl LayoutState {
     }
 
     fn move_focused(&mut self, dx: i32, dy: i32) {
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
+        if let Some(window) = self.find(self.focused) {
             if window.floating {
-                window.set_position(
-                    (window.x + dx as f32 * 48.).max(16.),
-                    (window.y + dy as f32 * 48.).max(16.),
-                );
+                self.nudge_focused(dx as f32 * 48., dy as f32 * 48.);
             } else {
                 swap_focused(&mut self.root, self.focused, dx, dy);
             }
@@ -1488,23 +1493,35 @@ impl LayoutState {
         }
     }
 
-    fn nudge_focused(&mut self, dx: f32, dy: f32) {
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if window.floating {
-                window.set_position((window.x + dx).max(16.), (window.y + dy).max(16.));
-            }
+    fn edit_floating_focused(&mut self, edit: impl FnOnce(&mut WindowNode)) {
+        if let Some(window) = find_mut(&mut self.root, self.focused).filter(|w| w.floating) {
+            // An explicit edit starts at the visible bounds and commits only what fits.
+            let fit = |w: &mut WindowNode| {
+                (w.x, w.y, w.width, w.height) =
+                    w.fitted_rect(self.workarea_width, self.workarea_height);
+            };
+            fit(window);
+            edit(window);
+            fit(window);
         }
     }
 
+    fn nudge_focused(&mut self, dx: f32, dy: f32) {
+        self.edit_floating_focused(|window| {
+            window.set_position(
+                (window.x + dx).max(window.x.min(16.)),
+                (window.y + dy).max(window.y.min(16.)),
+            );
+        });
+    }
+
     fn resize_floating_focused(&mut self, dw: f32, dh: f32) {
-        if let Some(window) = find_mut(&mut self.root, self.focused) {
-            if window.floating {
-                window.set_size(
-                    (window.width + dw).max(240.),
-                    (window.height + dh).max(180.),
-                );
-            }
-        }
+        self.edit_floating_focused(|window| {
+            window.set_size(
+                (window.width + dw).max(240.),
+                (window.height + dh).max(180.),
+            );
+        });
     }
 
     fn resize_focused(&mut self, delta: f32) {
@@ -1525,16 +1542,15 @@ impl LayoutState {
 
     fn window_view(&self, window: &WindowNode) -> LayoutWindowView {
         // Fit the visible pane without losing its placement on a larger display.
-        let width = window.width.min(self.workarea_width);
-        let height = window.height.min(self.workarea_height);
+        let (x, y, width, height) = window.fitted_rect(self.workarea_width, self.workarea_height);
         LayoutWindowView {
             id: window.id,
             title: window.title.clone(),
             detail: window.detail.clone(),
             floating: window.floating,
             focused: window.id == self.focused,
-            x: window.x.clamp(0., self.workarea_width - width),
-            y: window.y.clamp(0., self.workarea_height - height),
+            x,
+            y,
             width,
             height,
         }
@@ -2134,6 +2150,35 @@ mod tests {
         }
         layout.set_workarea(1440., 900.);
         assert_eq!(layout.focused_window(), Some(original));
+    }
+
+    #[test]
+    fn floating_edits_start_at_the_visible_edges_and_keep_the_result() {
+        let mut layout = LayoutState::demo();
+        layout.focus_window(4);
+        layout.set_workarea(1000., 400.);
+        layout.apply(&LayoutAction::NudgeLeft);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!((pane.x, pane.y), (596., 80.));
+        layout.apply(&LayoutAction::MoveUp);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!((pane.x, pane.y), (596., 32.));
+
+        layout.set_workarea(320., 240.);
+        layout.apply(&LayoutAction::ContractWindow);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!(
+            (pane.x, pane.y, pane.width, pane.height),
+            (0., 0., 280., 212.)
+        );
+        layout.apply(&LayoutAction::MoveRight);
+        layout.apply(&LayoutAction::ExpandWindow);
+        layout.set_workarea(1440., 900.);
+        let pane = layout.focused_window().unwrap();
+        assert_eq!(
+            (pane.x, pane.y, pane.width, pane.height),
+            (0., 0., 320., 240.)
+        );
     }
 
     #[test]
