@@ -1480,7 +1480,7 @@ const TC_CARD_FILL: u32 = 0x1f1f24;
 const TC_CARD_STROKE: u32 = 0x2b2b31;
 const TC_TEXT: u32 = 0xffffff;
 const TC_TEXT_DIM: u32 = 0x9a9aa0;
-const TC_TEXT_FAINT: u32 = 0x68686e;
+const TC_TEXT_FAINT: u32 = 0x8c8c92;
 const TC_ACCENT: u32 = 0x38bdf8;
 
 #[derive(Clone, Debug)]
