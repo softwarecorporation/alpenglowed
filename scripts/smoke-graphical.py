@@ -45,6 +45,19 @@ def gpui_status(pixels, log, index):
     return f"surfaces={roots}, keyboard={keys[-1:]}, red levels={levels}, peak={peak}"
 
 
+def screen_words(step):
+    # Isolate light lettering from dark panels and cyan borders for sparse OCR.
+    ink = subprocess.check_output([
+        "convert", OUT / f"{step}.png", "-channel", "R", "-separate", "+channel",
+        "-resize", "250%", "-threshold", "35%", "-negate", "-depth", "8", "pgm:-"
+    ], timeout=4)
+    text = subprocess.check_output([
+        "tesseract", "stdin", "stdout", "--psm", "11", "--dpi", "240"
+    ], input=ink, env=dict(os.environ, OMP_THREAD_LIMIT="1"), timeout=15).decode()
+    (OUT / f"{step}.txt").write_text(text)
+    return set(re.findall(r"[a-z]+", text.lower()))
+
+
 def smoke(phase, runtime, cleanup):
     control = f"{runtime}/control.sock"
     env = dict(os.environ, XDG_RUNTIME_DIR=runtime, ALPENGLOW_SESSION_CONTROL=control,
@@ -109,29 +122,14 @@ def smoke(phase, runtime, cleanup):
         env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd))
         start("gpui", "target/debug/alpenglowed", "--open-settings", "--demo-layout")
 
-        def read_screen(step, index):
+        def capture(step, index):
             log = OUT / "gpui.log"
             wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index), "painted", 20)
-            # Isolate light lettering from dark panels and cyan borders for sparse OCR.
-            ink = subprocess.check_output([
-                "convert", OUT / f"{step}.png", "-channel", "R", "-separate", "+channel",
-                "-resize", "250%", "-threshold", "35%", "-negate", "-depth", "8", "pgm:-"
-            ], timeout=4)
-            text = subprocess.check_output([
-                "tesseract", "stdin", "stdout", "--psm", "11", "--dpi", "240"
-            ], input=ink, timeout=8).decode()
-            (OUT / f"{step}.txt").write_text(text)
-            return set(re.findall(r"[a-z]+", text.lower()))
 
         # Settings must come forward on its own, not because the test raised it.
-        settings = read_screen("desktop-settings", 1)
-        controls = {"split", "focus", "float", "move", "toggle", "cycle", "flip"}
-        if not settings & {"windows", "system", "interface", "session"} or len(settings & controls) < 2:
-            raise RuntimeError(f"unreadable Settings navigation or controls: {sorted(settings)}")
+        capture("desktop-settings", 1)
         ipc("focus_window", id=1)
-        desktop = read_screen("desktop", 0)
-        if len(desktop & {"workspace", "scratch", "shell", "inspector"}) < 3:
-            raise RuntimeError(f"unreadable desktop pane titles: {sorted(desktop)}")
+        capture("desktop", 0)
         return
 
     # An IPC acknowledgement precedes the client's resize and buffer commit.
@@ -184,3 +182,12 @@ if __name__ == "__main__":
             except Exception:
                 subprocess.run(["import", "-silent", "-window", "root", OUT / f"{phase}-failure.png"], timeout=4)
                 raise
+
+    # Stop both software renderers before running OCR on a shared CI worker.
+    settings = screen_words("desktop-settings")
+    controls = {"split", "focus", "float", "move", "toggle", "cycle", "flip"}
+    if not settings & {"windows", "system", "interface", "session"} or len(settings & controls) < 2:
+        raise RuntimeError(f"unreadable Settings navigation or controls: {sorted(settings)}")
+    desktop = screen_words("desktop")
+    if len(desktop & {"workspace", "scratch", "shell", "inspector"}) < 3:
+        raise RuntimeError(f"unreadable desktop pane titles: {sorted(desktop)}")
