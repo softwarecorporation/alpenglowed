@@ -32,6 +32,19 @@ def swatches(frame):
     return "/".join("".join(color(x, y) for x in xs) for y in ys)
 
 
+def gpui_status(pixels, log, index):
+    # GPUI creates the fullscreen desktop first, then Settings. Ignore cursor surfaces.
+    roots = re.findall(rb"\.get_xdg_surface\([^,\n]+, wl_surface[@#](\d+)\)", log)
+    keys = re.findall(rb"wl_keyboard[@#]\d+\.(enter|leave)\(\d+, wl_surface[@#](\d+)", log)
+    red = pixels[::3]
+    levels, peak = len(set(red)), max(red, default=0)
+    if (b"alpenglowed-desktop" in log and b"alpenglowed-settings" in log
+            and len(roots) == 2 and keys[-1:] == [(b"enter", roots[index])]
+            and levels > 32 and peak > 160):
+        return "painted"
+    return f"surfaces={roots}, keyboard={keys[-1:]}, red levels={levels}, peak={peak}"
+
+
 def smoke(phase, runtime, cleanup):
     control = f"{runtime}/control.sock"
     env = dict(os.environ, XDG_RUNTIME_DIR=runtime, ALPENGLOW_SESSION_CONTROL=control,
@@ -96,13 +109,29 @@ def smoke(phase, runtime, cleanup):
         env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd))
         start("gpui", "target/debug/alpenglowed", "--open-settings", "--demo-layout")
 
-        def painted():
-            red = frame("desktop-settings")[::3]
-            log = (OUT / "gpui.log").read_bytes()
-            return (b"alpenglowed-desktop" in log and b"alpenglowed-settings" in log
-                    and len(set(red)) > 32 and max(red) > 160)
+        def read_screen(step, index):
+            log = OUT / "gpui.log"
+            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index), "painted", 20)
+            # Isolate light lettering from dark panels and cyan borders for sparse OCR.
+            ink = subprocess.check_output([
+                "convert", OUT / f"{step}.png", "-channel", "R", "-separate", "+channel",
+                "-resize", "250%", "-threshold", "35%", "-negate", "-depth", "8", "pgm:-"
+            ], timeout=4)
+            text = subprocess.check_output([
+                "tesseract", "stdin", "stdout", "--psm", "11", "--dpi", "240"
+            ], input=ink, timeout=8).decode()
+            (OUT / f"{step}.txt").write_text(text)
+            return set(re.findall(r"[a-z]+", text.lower()))
 
-        wait("desktop-settings", painted, True, 20)
+        # Settings must come forward on its own, not because the test raised it.
+        settings = read_screen("desktop-settings", 1)
+        controls = {"split", "focus", "float", "move", "toggle", "cycle", "flip"}
+        if not settings & {"windows", "system", "interface", "session"} or len(settings & controls) < 2:
+            raise RuntimeError(f"unreadable Settings navigation or controls: {sorted(settings)}")
+        ipc("focus_window", id=1)
+        desktop = read_screen("desktop", 0)
+        if len(desktop & {"workspace", "scratch", "shell", "inspector"}) < 3:
+            raise RuntimeError(f"unreadable desktop pane titles: {sorted(desktop)}")
         return
 
     # An IPC acknowledgement precedes the client's resize and buffer commit.

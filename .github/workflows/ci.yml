@@ -13,7 +13,7 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            xvfb xauth xdotool imagemagick foot fonts-dejavu-core \
+            xvfb xauth xdotool imagemagick tesseract-ocr tesseract-ocr-eng foot fonts-dejavu-core \
             libx11-xcb1 libxi6 libxcursor1 libxrandr2 libwayland-egl1 \
             libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers
       - run: cargo test --locked -p alpenglowed-comp

@@ -954,20 +954,23 @@ impl Alpenglowed {
                     .map(|layer| layer.wl_surface().clone())
             })
         });
-        let mut window = self
-            .windows
-            .iter()
+        // A selected toplevel waiting for its first buffer still owns its slot.
+        // Falling back here would let an earlier commit steal selection via focus_changed.
+        let window = match self
+            .layout_windows()
             .find(|(id, _)| *id == self.focused_index)
-            .and_then(|(_, win)| mapped_window(win));
-        if window.is_none() && !request_window {
-            window = self.space.elements().rev().find_map(mapped_window);
+        {
+            Some((_, win)) => mapped_window(win),
+            None if !request_window => self.space.elements().rev().find_map(mapped_window),
+            None => None,
         }
+        .cloned();
         let current = keyboard.current_focus();
         let target = keyboard_target(
             &mut self.exclusive_focus,
             exclusive,
             current.clone(),
-            window.cloned(),
+            window,
             request_window,
             |surface| focus_root(&self.space, surface),
         );

@@ -694,11 +694,9 @@ impl DesktopWindow {
             })
             .child(
                 div()
-                    .text_size(px(11.))
-                    .text_color(rgb(TEXT_DIM))
-                    .when(window.detail != "Ready", |label| {
-                        label.child(window.detail.clone())
-                    }),
+                    .text_size(px(14.))
+                    .text_color(rgb(TEXT))
+                    .child(window.title.clone()),
             )
             .child(
                 div()
