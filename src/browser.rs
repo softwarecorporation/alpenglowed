@@ -925,9 +925,21 @@ pub fn detach_native_webview() {
     macos_webview::detach();
 }
 
-pub fn set_native_webview_hidden(_hidden: bool) {
+/// Pages are rendered only by the macOS WKWebView. Elsewhere the standalone
+/// browser shows a "not implemented" panel and disables navigation and zoom
+/// instead of offering controls that do nothing.
+pub const NATIVE_WEBVIEW: bool = cfg!(target_os = "macos");
+const COMMAND_KEY: &str = if cfg!(target_os = "macos") {
+    "⌘"
+} else {
+    "Ctrl+"
+};
+
+pub fn set_native_webview_hidden(hidden: bool) {
     #[cfg(target_os = "macos")]
-    macos_webview::set_hidden(_hidden);
+    macos_webview::set_hidden(hidden);
+    #[cfg(not(target_os = "macos"))]
+    let _ = hidden; // no native web view to hide
 }
 
 pub fn browser_go_back() {
@@ -945,9 +957,11 @@ pub fn browser_reload() {
     macos_webview::reload();
 }
 
-pub fn browser_set_zoom(_zoom: f64) {
+pub fn browser_set_zoom(zoom: f64) {
     #[cfg(target_os = "macos")]
-    macos_webview::set_zoom(_zoom);
+    macos_webview::set_zoom(zoom);
+    #[cfg(not(target_os = "macos"))]
+    let _ = zoom; // no native web view to zoom; callers check NATIVE_WEBVIEW
 }
 
 pub fn browser_current_title() -> Option<String> {
@@ -1188,31 +1202,45 @@ impl StandaloneBrowserWindow {
         }
     }
 
+    // Navigation and zoom act on the native web view, so they are disabled
+    // where there is none rather than changing state that nothing renders.
     pub fn go_back(&mut self) {
-        browser_go_back();
+        if NATIVE_WEBVIEW {
+            browser_go_back();
+        }
     }
 
     pub fn go_forward(&mut self) {
-        browser_go_forward();
+        if NATIVE_WEBVIEW {
+            browser_go_forward();
+        }
     }
 
     pub fn reload(&mut self) {
-        browser_reload();
+        if NATIVE_WEBVIEW {
+            browser_reload();
+        }
     }
 
     pub fn zoom_in(&mut self) {
-        self.zoom = (self.zoom + 0.1).min(2.5);
-        browser_set_zoom(self.zoom);
+        if NATIVE_WEBVIEW {
+            self.zoom = (self.zoom + 0.1).min(2.5);
+            browser_set_zoom(self.zoom);
+        }
     }
 
     pub fn zoom_out(&mut self) {
-        self.zoom = (self.zoom - 0.1).max(0.5);
-        browser_set_zoom(self.zoom);
+        if NATIVE_WEBVIEW {
+            self.zoom = (self.zoom - 0.1).max(0.5);
+            browser_set_zoom(self.zoom);
+        }
     }
 
     pub fn reset_zoom(&mut self) {
-        self.zoom = 1.0;
-        browser_set_zoom(1.0);
+        if NATIVE_WEBVIEW {
+            self.zoom = 1.0;
+            browser_set_zoom(1.0);
+        }
     }
 
     pub fn toggle_bookmark(&mut self) {
@@ -1354,18 +1382,20 @@ impl StandaloneBrowserWindow {
         } else {
             list.push(OmnibarCandidate {
                 title: "New Tab".to_string(),
-                subtitle: "Open blank tab (⌘T)".to_string(),
+                subtitle: format!("Open blank tab ({COMMAND_KEY}T)"),
                 icon: SfSymbol::Plus,
                 icon_color: 0x94a3b8,
                 action: OmnibarAction::NewTab,
             });
-            list.push(OmnibarCandidate {
-                title: "Reload Page".to_string(),
-                subtitle: "Refresh current page (⌘R)".to_string(),
-                icon: SfSymbol::ArrowUturnBackward,
-                icon_color: 0x94a3b8,
-                action: OmnibarAction::Reload,
-            });
+            if NATIVE_WEBVIEW {
+                list.push(OmnibarCandidate {
+                    title: "Reload Page".to_string(),
+                    subtitle: format!("Refresh current page ({COMMAND_KEY}R)"),
+                    icon: SfSymbol::ArrowUturnBackward,
+                    icon_color: 0x94a3b8,
+                    action: OmnibarAction::Reload,
+                });
+            }
             list.push(OmnibarCandidate {
                 title: "Copy URL".to_string(),
                 subtitle: self.active_url(),
@@ -1375,7 +1405,7 @@ impl StandaloneBrowserWindow {
             });
             list.push(OmnibarCandidate {
                 title: "Bookmark Page".to_string(),
-                subtitle: "Toggle bookmark for active page (⌘D)".to_string(),
+                subtitle: format!("Toggle bookmark for active page ({COMMAND_KEY}D)"),
                 icon: SfSymbol::Bookmark,
                 icon_color: 0xf59e0b,
                 action: OmnibarAction::Bookmark,
@@ -1400,7 +1430,7 @@ impl StandaloneBrowserWindow {
             }
             list.push(OmnibarCandidate {
                 title: "Close Tab".to_string(),
-                subtitle: "Close current active tab (⌘W)".to_string(),
+                subtitle: format!("Close current active tab ({COMMAND_KEY}W)"),
                 icon: SfSymbol::Xmark,
                 icon_color: 0xf87171,
                 action: OmnibarAction::CloseTab,
@@ -1477,7 +1507,6 @@ pub enum OmnibarAction {
 
 impl Render for StandaloneBrowserWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        #[cfg(target_os = "macos")]
         let active_url = self.active_url();
         let is_bookmarked = self.is_bookmarked();
         let zoom_pct = (self.zoom * 100.0).round() as u32;
@@ -1873,11 +1902,15 @@ impl Render for StandaloneBrowserWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.go_back();
-                                        cx.notify();
-                                    }))
+                                    .when(NATIVE_WEBVIEW, |button| {
+                                        button.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.go_back();
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .when(!NATIVE_WEBVIEW, |button| button.opacity(0.35))
                                     .child(icons::sf_icon(SfSymbol::ChevronLeft, 10.5, TC_TEXT_DIM)),
                             )
                             // Nav Forward button
@@ -1893,11 +1926,15 @@ impl Render for StandaloneBrowserWindow {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.go_forward();
-                                        cx.notify();
-                                    }))
+                                    .when(NATIVE_WEBVIEW, |button| {
+                                        button.cursor_pointer().on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.go_forward();
+                                                cx.notify();
+                                            },
+                                        ))
+                                    })
+                                    .when(!NATIVE_WEBVIEW, |button| button.opacity(0.35))
                                     .child(icons::sf_icon(SfSymbol::ChevronRight, 10.5, TC_TEXT_DIM)),
                             )
                             // Floating Tab Chips
@@ -1985,11 +2022,17 @@ impl Render for StandaloneBrowserWindow {
                                             .child(
                                                 div()
                                                     .id("active-tab-reload-button")
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.reload();
-                                                        cx.notify();
-                                                    }))
+                                                    .when(NATIVE_WEBVIEW, |button| {
+                                                        button.cursor_pointer().on_click(
+                                                            cx.listener(|this, _, _, cx| {
+                                                                this.reload();
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                    })
+                                                    .when(!NATIVE_WEBVIEW, |button| {
+                                                        button.opacity(0.35)
+                                                    })
                                                     .child(icons::sf_icon(
                                                         SfSymbol::ArrowUturnBackward,
                                                         9.5,
@@ -2160,7 +2203,7 @@ impl Render for StandaloneBrowserWindow {
                                             .font(font("Geist Mono"))
                                             .text_size(px(10.5))
                                             .text_color(rgb(TC_TEXT_FAINT))
-                                            .child("⌘K"),
+                                            .child(format!("{COMMAND_KEY}K")),
                                     ),
                             ),
                     ),
@@ -2180,7 +2223,31 @@ impl Render for StandaloneBrowserWindow {
                             .flex_col()
                             .justify_center()
                             .items_center()
-                            .when(self.command_bar_open, |canvas| {
+                            .when(!NATIVE_WEBVIEW, |canvas| {
+                                canvas.child(
+                                    div()
+                                        .id("browser-no-webview")
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(icons::sf_icon(SfSymbol::Globe, 28.0, TC_TEXT_FAINT))
+                                        .child(
+                                            div()
+                                                .font(font("Geist Mono"))
+                                                .text_size(px(13.))
+                                                .text_color(rgb(TC_TEXT_DIM))
+                                                .child(active_url.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(TC_TEXT_FAINT))
+                                                .child("Page rendering is not implemented on this platform"),
+                                        ),
+                                )
+                            })
+                            .when(NATIVE_WEBVIEW && self.command_bar_open, |canvas| {
                                 canvas.child(
                                     div()
                                         .flex()
@@ -2408,6 +2475,7 @@ pub fn open_browser_window(initial_url: Option<String>, cx: &mut App) {
     ensure_regular_activation_policy();
 
     let options = WindowOptions {
+        app_id: Some("alpenglowed-browser".into()),
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: Point::new(px(100.), px(60.)),
             size: Size {
@@ -2600,7 +2668,12 @@ mod tests {
 
         let initial_zoom = win.zoom;
         win.zoom_in();
-        assert!(win.zoom > initial_zoom);
+        if NATIVE_WEBVIEW {
+            assert!(win.zoom > initial_zoom);
+        } else {
+            // Nothing renders the page, so zoom must not pretend to change.
+            assert!((win.zoom - initial_zoom).abs() < f64::EPSILON);
+        }
 
         win.zoom_out();
         assert!((win.zoom - initial_zoom).abs() < f64::EPSILON);
@@ -2672,6 +2745,12 @@ mod tests {
         let cands = win.omnibar_candidates();
         assert!(!cands.is_empty());
         assert!(cands.iter().any(|c| c.title == "New Tab"));
+        assert_eq!(
+            cands
+                .iter()
+                .any(|c| matches!(c.action, OmnibarAction::Reload)),
+            cfg!(target_os = "macos")
+        );
         assert!(cands.iter().any(|c| c.title == "Duplicate Tab"));
         assert!(cands.iter().any(|c| c.title.starts_with("Switch to Tab")));
 
