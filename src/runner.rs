@@ -223,6 +223,36 @@ mod tests {
     }
 
     #[test]
+    fn confirm_preserves_copy_text_for_notes_snippets_and_dictionary() {
+        let mut runner = Runner::with_role(crate::role::SessionRole::Potato);
+        for (plugin, query, expected) in [
+            ("notes", "note: Sam's $5\n50% off", "Sam's $5\n50% off"),
+            ("snippets", "snippet shrug", "¯\\_(ツ)_/¯"),
+            (
+                "dictionary",
+                "define ephemeral",
+                "adj. Lasting for a very short time; transitory.",
+            ),
+        ] {
+            runner.query = query.to_string();
+            runner.update_with_windows(&[]);
+            let index = runner
+                .results
+                .iter()
+                .position(|row| row.plugin_id == plugin)
+                .unwrap();
+            runner.select(index);
+            assert_eq!(
+                runner.confirm(),
+                Some(PluginAction::Copy {
+                    text: expected.to_string()
+                }),
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
     fn update_should_return_tiling_action_for_window_mode_query() {
         let mut runner = Runner::new();
         runner.query = "tile".to_string();

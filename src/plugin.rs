@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 pub enum PluginAction {
     Launch { program: String },
     Shell { command: String },
+    Copy { text: String },
     FocusWindow { id: usize },
     SetWindowMode { mode: WindowMode },
     CycleWindowMode,
@@ -160,13 +161,6 @@ pub fn urlencode_str(text: &str) -> String {
         }
     }
     out
-}
-
-fn clipboard_copy_command(text: &str) -> String {
-    let quoted = shell_single_quote(text);
-    format!(
-        "printf '%s' {quoted} | wl-copy 2>/dev/null || printf '%s' {quoted} | xclip -selection clipboard"
-    )
 }
 
 fn window_results(
@@ -327,8 +321,8 @@ impl Plugin for EmojiPlugin {
                     title: format!("{emoji}  :{name}"),
                     subtitle: "emoji".to_string(),
                     score,
-                    action: PluginAction::Shell {
-                        command: clipboard_copy_command(emoji),
+                    action: PluginAction::Copy {
+                        text: (*emoji).to_string(),
                     },
                 })
             })
@@ -655,9 +649,7 @@ impl Plugin for CalculatorPlugin {
                 title: format!("= {formatted}"),
                 subtitle: "calculator (Enter to copy)".to_string(),
                 score: i64::MAX,
-                action: PluginAction::Shell {
-                    command: clipboard_copy_command(&formatted),
-                },
+                action: PluginAction::Copy { text: formatted },
             }]
         })
     }
@@ -1708,14 +1700,13 @@ impl Plugin for ColorPlugin {
         let (Some(r), Some(g), Some(b)) = parsed else {
             return Vec::new();
         };
+        let rgb = format!("rgb({r}, {g}, {b})");
         vec![PluginResult {
             plugin_id: self.id().to_string(),
-            title: format!("#{hex} = rgb({r}, {g}, {b})"),
+            title: format!("#{hex} = {rgb}"),
             subtitle: "color".to_string(),
             score: i64::MAX,
-            action: PluginAction::Shell {
-                command: clipboard_copy_command(&format!("rgb({r}, {g}, {b})")),
-            },
+            action: PluginAction::Copy { text: rgb },
         }]
     }
 }
@@ -1742,14 +1733,13 @@ impl Plugin for UnitConverterPlugin {
         let Some(result) = convert_units(value, &from, &to) else {
             return Vec::new();
         };
+        let formatted = format!("{result:.4}");
         vec![PluginResult {
             plugin_id: self.id().to_string(),
-            title: format!("{value} {from} = {result:.4} {to}"),
+            title: format!("{value} {from} = {formatted} {to}"),
             subtitle: "unit converter".to_string(),
             score: i64::MAX,
-            action: PluginAction::Shell {
-                command: clipboard_copy_command(&format!("{result:.4}")),
-            },
+            action: PluginAction::Copy { text: formatted },
         }]
     }
 }
@@ -2147,17 +2137,15 @@ impl Plugin for SnippetsPlugin {
         if trimmed.is_empty() {
             return Vec::new();
         }
-        let snippet = |name: &str, bang: &str, expanded: &str, score| PluginResult {
+        let snippet = |name: &str, bang: &str, expanded: String, score| PluginResult {
             plugin_id: self.id().to_string(),
             title: format!("Snippet: {name}"),
             subtitle: format!("{bang} → {expanded}"),
             score,
-            action: PluginAction::Shell {
-                command: clipboard_copy_command(expanded),
-            },
+            action: PluginAction::Copy { text: expanded },
         };
         if let Some((name, bang, expanded)) = resolve_text_macro(trimmed) {
-            return vec![snippet(&name, &bang, &expanded, i64::MAX)];
+            return vec![snippet(&name, &bang, expanded, i64::MAX)];
         }
         let needle = trimmed
             .strip_prefix("snip ")
@@ -2179,7 +2167,7 @@ impl Plugin for SnippetsPlugin {
                 };
                 matched.map(|score| {
                     let expanded = expand_macro_template(m.template, "");
-                    snippet(m.name, m.bang, &expanded, score)
+                    snippet(m.name, m.bang, expanded, score)
                 })
             })
             .collect()
@@ -2255,8 +2243,8 @@ impl Plugin for DictionaryPlugin {
                     title: format!("Define {term}"),
                     subtitle: (*def).to_string(),
                     score: s + 500,
-                    action: PluginAction::Shell {
-                        command: clipboard_copy_command(def),
+                    action: PluginAction::Copy {
+                        text: (*def).to_string(),
                     },
                 })
             })
@@ -2267,8 +2255,8 @@ impl Plugin for DictionaryPlugin {
                 title: format!("Define \"{word}\""),
                 subtitle: "copy word or look up definition".to_string(),
                 score: 400,
-                action: PluginAction::Shell {
-                    command: clipboard_copy_command(word),
+                action: PluginAction::Copy {
+                    text: word.to_string(),
                 },
             });
         }
@@ -2313,8 +2301,8 @@ impl Plugin for NotesPlugin {
                     title: format!("Copy Note: {note_body}"),
                     subtitle: "copy note to clipboard".to_string(),
                     score: i64::MAX,
-                    action: PluginAction::Shell {
-                        command: clipboard_copy_command(note_body),
+                    action: PluginAction::Copy {
+                        text: note_body.to_string(),
                     },
                 }];
             }
@@ -2332,8 +2320,8 @@ impl Plugin for NotesPlugin {
                         title: (*title).to_string(),
                         subtitle: (*detail).to_string(),
                         score,
-                        action: PluginAction::Shell {
-                            command: clipboard_copy_command(detail),
+                        action: PluginAction::Copy {
+                            text: (*detail).to_string(),
                         },
                     })
             })
@@ -3284,12 +3272,9 @@ impl BrowserTransportState {
                 }
                 None
             }
-            BrowserCommand::Share => {
-                let url = self.active_url().to_string();
-                Some(PluginAction::Shell {
-                    command: clipboard_copy_command(&url),
-                })
-            }
+            BrowserCommand::Share => Some(PluginAction::Copy {
+                text: self.active_url().to_string(),
+            }),
             BrowserCommand::Find(query) => {
                 self.last_find = Some(query);
                 None
@@ -3593,15 +3578,21 @@ mod tests {
             assert_eq!(value.parse::<f64>().unwrap(), expected);
             let rows = CalculatorPlugin.query(expr, &SkimMatcherV2::default());
             assert_eq!(rows[0].title, format!("= {value}"));
-            assert_eq!(
-                rows[0].action,
-                PluginAction::Shell {
-                    command: clipboard_copy_command(&value)
-                }
-            );
+            assert_eq!(rows[0].action, PluginAction::Copy { text: value });
         }
         assert_eq!(evaluate_calculator("1 / 3").as_deref(), Some("0.333333"));
         assert_eq!(evaluate_calculator("-0").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn emoji_copies_the_complete_glyph_without_the_label() {
+        let results = EmojiPlugin.query(":warning", &SkimMatcherV2::default());
+        assert_eq!(
+            results[0].action,
+            PluginAction::Copy {
+                text: "⚠️".into()
+            }
+        );
     }
 
     #[test]
@@ -3661,10 +3652,29 @@ mod tests {
         let snip = SnippetsPlugin.query(";shrug", &matcher);
         assert_eq!(snip.len(), 1);
         assert!(snip[0].title.contains("Shrug"));
+        assert_eq!(
+            snip[0].action,
+            PluginAction::Copy {
+                text: "¯\\_(ツ)_/¯".into()
+            }
+        );
 
         let dict = DictionaryPlugin.query("define alpenglow", &matcher);
         assert!(!dict.is_empty());
         assert!(dict[0].subtitle.contains("reddish glow"));
+        assert_eq!(
+            dict[0].action,
+            PluginAction::Copy {
+                text: dict[0].subtitle.clone()
+            }
+        );
+        let unknown = DictionaryPlugin.query("dict O'Reilly", &matcher);
+        assert_eq!(
+            unknown[0].action,
+            PluginAction::Copy {
+                text: "O'Reilly".into()
+            }
+        );
 
         for query in ["note: buy milk", "note add buy milk"] {
             let notes = NotesPlugin.query(query, &matcher);
@@ -3673,8 +3683,18 @@ mod tests {
             assert_eq!(notes[0].subtitle, "copy note to clipboard");
             assert_eq!(
                 notes[0].action,
-                PluginAction::Shell {
-                    command: clipboard_copy_command("buy milk")
+                PluginAction::Copy {
+                    text: "buy milk".into()
+                }
+            );
+        }
+        let notes = NotesPlugin.query("note", &matcher);
+        assert!(!notes.is_empty());
+        for note in notes {
+            assert_eq!(
+                note.action,
+                PluginAction::Copy {
+                    text: note.subtitle
                 }
             );
         }
@@ -3699,8 +3719,8 @@ mod tests {
             assert_eq!(results[0].plugin_id, "snippets");
             assert_eq!(
                 results[0].action,
-                PluginAction::Shell {
-                    command: clipboard_copy_command(text),
+                PluginAction::Copy {
+                    text: text.to_string(),
                 }
             );
         }
@@ -3791,6 +3811,12 @@ mod tests {
         assert!(results[0].title.contains("rgb(255, 255, 255)"));
         let results = ColorPlugin.query("#ff0000", &SkimMatcherV2::default());
         assert!(results[0].title.contains("rgb(255, 0, 0)"));
+        assert_eq!(
+            results[0].action,
+            PluginAction::Copy {
+                text: "rgb(255, 0, 0)".into()
+            }
+        );
     }
 
     #[test]
@@ -3830,6 +3856,12 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].title.contains("10 km"));
         assert!(results[0].title.contains("mi"));
+        assert_eq!(
+            results[0].action,
+            PluginAction::Copy {
+                text: "6.2137".into()
+            }
+        );
     }
 
     #[test]
@@ -4001,6 +4033,12 @@ mod tests {
         ));
         assert_eq!(transport.active_url(), "https://smithay.github.io");
         assert_eq!(transport.history[0], "https://smithay.github.io");
+        assert_eq!(
+            transport.execute(BrowserCommand::Share),
+            Some(PluginAction::Copy {
+                text: "https://smithay.github.io".into()
+            })
+        );
 
         let prev_bookmarks = transport.bookmarks.len();
         transport.execute(BrowserCommand::AddBookmark);

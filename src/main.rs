@@ -156,6 +156,18 @@ pub struct RowOffsets {
     pub command_offset: usize,
 }
 
+fn is_quicklink(command: &plugin::BrowserCommand) -> bool {
+    use plugin::BrowserCommand;
+    // The launcher can open a URL, but it doesn't own a browser window's tabs or page.
+    matches!(
+        command,
+        BrowserCommand::Navigate(_)
+            | BrowserCommand::Search { .. }
+            | BrowserCommand::NewTab
+            | BrowserCommand::Share
+    )
+}
+
 impl RowOffsets {
     pub fn compute(query: &str, view_mode: ViewMode, extras: bool) -> Self {
         let trimmed = query.trim();
@@ -175,7 +187,11 @@ impl RowOffsets {
             };
         }
         let has_macro = plugin::resolve_text_macro(trimmed).is_some();
-        let has_url = !has_macro && extras && plugin::parse_browser_command(trimmed).is_some();
+        let has_url = !has_macro
+            && extras
+            && plugin::parse_browser_command(trimmed)
+                .as_ref()
+                .is_some_and(is_quicklink);
         let has_calc = plugin::evaluate_calculator(trimmed).is_some();
         let lower = trimmed.to_lowercase();
         let has_win = !trimmed.is_empty()
@@ -381,6 +397,13 @@ impl RoverPill {
             "Snippet" => "Copy Snippet",
             "Quicklink" => "Open in Browser",
             "Calculator" => "Copy Answer",
+            _ if matches!(
+                self.action,
+                RoverPillAction::Plugin(PluginAction::Copy { .. })
+            ) =>
+            {
+                "Copy"
+            }
             _ => "Open Command",
         }
     }
@@ -603,7 +626,7 @@ fn classify_plugin_row(
             true,
             Vec::new(),
         ),
-        PluginAction::Shell { .. } => {
+        PluginAction::Copy { .. } | PluginAction::Shell { .. } => {
             if title.starts_with('=') {
                 ("Results", "Calculator", "=", 0xf59e0b, false, Vec::new())
             } else if title.starts_with("Snippet:") {
@@ -1017,6 +1040,11 @@ impl DesktopModel {
                     }
                 }
             });
+            if !is_quicklink(&command) {
+                self.pills.clear();
+                self.selected_pill = 0;
+                return;
+            }
             let (title, detail) = match &command {
                 BrowserCommand::Navigate(url) => ("Open in Alpenglow Browser", url.clone()),
                 BrowserCommand::Search { engine_name, query } => (
@@ -1380,7 +1408,9 @@ impl DesktopModel {
                 title: clean_title,
                 subtitle: show_sub,
                 section: if is_filtering { "Results" } else { sec },
-                kind_label: if kind_label == "Window Management" || kind_label == "Room" {
+                kind_label: if result.plugin_id == "dictionary" {
+                    "Dictionary"
+                } else if kind_label == "Window Management" || kind_label == "Room" {
                     "Window"
                 } else {
                     kind_label
@@ -1584,10 +1614,7 @@ impl DesktopModel {
             RoverPillAction::Browser(cmd) => {
                 // A quicklink has already resolved the URL. Use the integrated window
                 // instead of also running the transport's external browser command.
-                let open = matches!(
-                    cmd,
-                    plugin::BrowserCommand::NewTab | plugin::BrowserCommand::Reload
-                );
+                let open = matches!(cmd, plugin::BrowserCommand::NewTab);
                 let navigation = self.browser.execute(cmd);
                 let url = self.browser.active_url().to_string();
                 self.last_action = format!("Browser: {url}");
@@ -1711,6 +1738,10 @@ impl DesktopModel {
             PluginAction::Launch { program } => {
                 self.set_last_action(program.clone(), "app launch");
                 let _ = Command::new(program).spawn();
+            }
+            PluginAction::Copy { text } => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.last_action = "Copied to clipboard".into();
             }
             PluginAction::Shell { command } => {
                 if self.view_mode == ViewMode::Terminal {
@@ -2594,6 +2625,9 @@ impl LauncherWindow {
             });
             return;
         }
+        if self.desktop.read(cx).view_mode == ViewMode::Browser {
+            return;
+        }
         let action = self.desktop.read(cx).runner.confirm();
         if let Some(action) = action {
             if !matches!(action, PluginAction::None) {
@@ -3024,6 +3058,11 @@ impl LauncherWindow {
         }
 
         if desktop.pills.is_empty() {
+            let message = if desktop.view_mode == ViewMode::Browser {
+                "Use the browser window for this command"
+            } else {
+                "No matching applications or commands"
+            };
             return div()
                 .w_full()
                 .px(px(16.))
@@ -3032,7 +3071,7 @@ impl LauncherWindow {
                 .text_color(rgb(TC_TEXT_SECONDARY))
                 .child(shell_text_component(
                     "LauncherNoResults",
-                    &[("message", "No matching applications or commands")],
+                    &[("message", message)],
                 ));
         }
 
@@ -3072,7 +3111,10 @@ impl LauncherWindow {
                 &pill.subtitle,
             );
             let inline_preview = (!pill.subtitle.is_empty()
-                && matches!(pill.kind_label, "Snippet" | "Quicklink" | "Calculator"))
+                && matches!(
+                    pill.kind_label,
+                    "Snippet" | "Quicklink" | "Calculator" | "Dictionary"
+                ))
             .then(|| SharedString::from(pill.subtitle.clone()));
 
             let row_el = components::list_row(
@@ -3156,14 +3198,22 @@ impl LauncherWindow {
             )
     }
 
-    fn render_footer(&self, desktop: &DesktopModel) -> Div {
-        let primary_label = desktop
-            .pills
-            .get(desktop.selected_pill)
-            .map(RoverPill::primary_verb)
-            .unwrap_or("Open");
+    fn render_footer(&self, cx: &Context<Self>) -> Div {
+        let desktop = self.desktop.read(cx);
+        let primary_label = if desktop.menu_open() {
+            desktop
+                .actions_for_selected()
+                .get(desktop.selected_action)
+                .map(|action| action.label)
+        } else if desktop.view_mode == ViewMode::Terminal {
+            Some("Run")
+        } else {
+            desktop
+                .pills
+                .get(desktop.selected_pill)
+                .map(RoverPill::primary_verb)
+        };
         let app_menu_entity = self.desktop.clone();
-        let primary_entity = self.desktop.clone();
         let actions_entity = self.desktop.clone();
 
         div()
@@ -3199,22 +3249,18 @@ impl LauncherWindow {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(
-                        components::bar_button(
-                            "tinycast-primary-action-btn",
-                            primary_label,
-                            false,
-                            true,
-                            &["↵"],
+                    .when_some(primary_label, |bar, label| {
+                        bar.child(
+                            components::bar_button(
+                                "tinycast-primary-action-btn",
+                                label,
+                                false,
+                                true,
+                                &["↵"],
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.confirm(cx))),
                         )
-                        .on_click(move |_, _, cx| {
-                            primary_entity.update(cx, |d, cx| {
-                                if let Some(pill) = d.pills.get(d.selected_pill).cloned() {
-                                    d.execute_pill(pill, cx);
-                                }
-                            });
-                        }),
-                    )
+                    })
                     .child(
                         components::bar_button(
                             "rover-footer-actions-btn",
@@ -4546,7 +4592,7 @@ impl Render for LauncherWindow {
                                 .child(self.render_bar(cx))
                                 .child(self.render_results(cx)),
                         )
-                        .child(self.render_footer(self.desktop.read(cx)))
+                        .child(self.render_footer(cx))
                         .when(show_popover, |panel| {
                             panel.child(self.render_actions_overlay(self.desktop.read(cx)))
                         }),
@@ -5801,6 +5847,13 @@ mod tests {
         let search_bang = RowOffsets::compute("!gh smithay", ViewMode::Main, true);
         assert!(search_bang.has_url);
         assert!(!search_bang.has_terminal);
+
+        for command in ["reload", "refresh", "r!", "tabs", "history", "bk rust"] {
+            assert!(
+                !RowOffsets::compute(command, ViewMode::Main, true).has_url,
+                "{command}"
+            );
+        }
 
         let calc = RowOffsets::compute("24 * 7", ViewMode::Main, true);
         assert!(calc.has_calc);
