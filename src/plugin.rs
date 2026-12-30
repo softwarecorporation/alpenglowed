@@ -2663,7 +2663,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
     #[derive(Clone, Copy)]
     enum Number {
         Fraction(i128, i128),
-        Float(f64),
+        Float(f64, f64),
     }
     impl Number {
         fn literal(text: &str) -> Option<Self> {
@@ -2675,11 +2675,38 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             Some(Self::Fraction(units, scale))
         }
 
-        fn value(self) -> f64 {
-            match self {
-                Self::Fraction(n, d) => n as f64 / d as f64,
-                Self::Float(value) => value,
+        fn parts(self) -> (f64, f64) {
+            fn split(n: i128) -> (f64, f64) {
+                let high = n as f64;
+                // The largest positive integers round up one past i128::MAX.
+                let low = if high == -(i128::MIN as f64) {
+                    n - i128::MAX - 1
+                } else {
+                    n - high as i128
+                };
+                (high, low as f64)
             }
+            match self {
+                Self::Fraction(n, d) => Self::quotient(split(n), split(d)),
+                Self::Float(high, low) => (high, low),
+            }
+        }
+
+        fn quotient((a, da): (f64, f64), (b, db): (f64, f64)) -> (f64, f64) {
+            let q = a / b;
+            (q, ((-q).mul_add(b, a) + da - q * db) / b)
+        }
+
+        // Neumaier summation keeps the low part when a later term cancels the
+        // large one. Store it on the number so parentheses don't discard it.
+        fn sum(a: f64, b: f64) -> (f64, f64) {
+            let total = a + b;
+            let error = if a.abs() >= b.abs() {
+                (a - total) + b
+            } else {
+                (b - total) + a
+            };
+            (total, error)
         }
 
         fn integer(self) -> Option<i128> {
@@ -2701,13 +2728,14 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                     return text.trim_end_matches('0').trim_end_matches('.').to_string();
                 }
             }
-            format_calc_number(self.value())
+            let (high, low) = self.parts();
+            format_calc_number(high + low)
         }
 
-        fn finite(value: f64) -> CalcResult {
-            value
-                .is_finite()
-                .then_some(Self::Float(value))
+        fn finite(value: f64, correction: f64) -> CalcResult {
+            let (high, low) = Self::sum(value, correction);
+            high.is_finite()
+                .then_some(Self::Float(high, low))
                 .ok_or(CalcError::Limit)
         }
 
@@ -2752,16 +2780,24 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             if let Some(exact) = self.checked(op, rhs) {
                 return Ok(exact);
             }
-            let (a, b) = (self.value(), rhs.value());
-            Self::finite(match op {
-                b'+' => a + b,
-                b'-' => a - b,
-                b'*' => a * b,
-                b'/' if b != 0.0 => a / b,
-                b'%' if b != 0.0 => a % b,
-                b'^' => a.powf(b),
+            let (a, da) = self.parts();
+            let (b, db) = rhs.parts();
+            let (value, correction) = match op {
+                b'+' | b'-' => {
+                    let (b, db) = if op == b'-' { (-b, -db) } else { (b, db) };
+                    let (total, error) = Self::sum(a, b);
+                    (total, error + (da + db))
+                }
+                b'*' => {
+                    let product = a * b;
+                    (product, a.mul_add(b, -product) + a * db + b * da)
+                }
+                b'/' if b != 0.0 => Self::quotient((a, da), (b, db)),
+                b'%' if b != 0.0 => ((a + da) % (b + db), 0.0),
+                b'^' => ((a + da).powf(b + db), 0.0),
                 _ => return Err(CalcError::Unsupported),
-            })
+            };
+            Self::finite(value, correction)
         }
     }
 
@@ -2790,7 +2826,6 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
         }
         fn parse_expr(&mut self) -> CalcResult {
             let mut lhs = self.parse_term()?;
-            let mut correction = 0.0;
             loop {
                 self.skip_ws();
                 if self.pos >= self.bytes.len() {
@@ -2799,34 +2834,14 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 match self.bytes[self.pos] {
                     op @ (b'+' | b'-') => {
                         self.pos += 1;
-                        let rhs = self.parse_term()?;
-                        let sum = lhs.binary(op, rhs)?;
+                        lhs = lhs.binary(op, self.parse_term()?)?;
                         // Finish checking nesting and overflow before allowing the fallback.
-                        if let Number::Float(total) = sum {
-                            self.inexact_sum = true;
-                            // Neumaier summation keeps the low part when a later term
-                            // cancels the large one. Fractional powers cannot use bc.
-                            let a = lhs.value();
-                            let b = if op == b'+' {
-                                rhs.value()
-                            } else {
-                                -rhs.value()
-                            };
-                            correction += if a.abs() >= b.abs() {
-                                (a - total) + b
-                            } else {
-                                (b - total) + a
-                            };
-                        }
-                        lhs = sum;
+                        self.inexact_sum |= matches!(lhs, Number::Float(..));
                     }
                     _ => break,
                 }
             }
-            match lhs {
-                Number::Float(total) => Number::finite(total + correction),
-                _ => Ok(lhs),
-            }
+            Ok(lhs)
         }
         fn parse_term(&mut self) -> CalcResult {
             let mut lhs = self.parse_power()?;
@@ -2911,7 +2926,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             if let Some(exact) = Number::literal(text) {
                 return Ok(exact);
             }
-            Number::finite(text.parse().map_err(|_| CalcError::Unsupported)?)
+            Number::finite(text.parse().map_err(|_| CalcError::Unsupported)?, 0.0)
         }
     }
     let mut parser = Parser {
@@ -3661,6 +3676,10 @@ mod tests {
             ("10^17+1^0.5-10^17", "1"),
             ("2^0.5-10^17+10^17", "1.414214"),
             ("(10^17-9^0.5-10^17)*2", "-6"),
+            ("10^17+1^0.5-100000000000000001", "0"),
+            ("(1/10^30+2^0.5)-2^0.5", "1e-30"),
+            ("2^0.5-(2^0.5+1/10^30)", "-1e-30"),
+            ("(10^17+2^0.5)/2-50000000000000000", "0.707107"),
             ("4^0.5+1", "3"),
             ("1-9^(1/2)", "-2"),
             ("4^-0.5+1", "1.5"),
