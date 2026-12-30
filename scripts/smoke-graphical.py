@@ -32,13 +32,13 @@ def swatches(frame):
     return "/".join("".join(color(x, y) for x in xs) for y in ys)
 
 
-def gpui_status(pixels, log, index):
-    # GPUI creates the fullscreen desktop first, then Settings. Ignore cursor surfaces.
+def gpui_status(pixels, log, index, secondary):
+    # GPUI creates the fullscreen desktop first, then Settings or the launcher. Ignore cursor surfaces.
     roots = re.findall(rb"\.get_xdg_surface\([^,\n]+, wl_surface[@#](\d+)\)", log)
     keys = re.findall(rb"wl_keyboard[@#]\d+\.(enter|leave)\(\d+, wl_surface[@#](\d+)", log)
     red = pixels[::3]
     levels, peak = len(set(red)), max(red, default=0)
-    if (b"alpenglowed-desktop" in log and b"alpenglowed-settings" in log
+    if (b"alpenglowed-desktop" in log and secondary in log
             and len(roots) == 2 and keys[-1:] == [(b"enter", roots[index])]
             and levels > 32 and peak > 160):
         return "painted"
@@ -117,14 +117,30 @@ def smoke(phase, runtime, cleanup):
         subprocess.run(["import", "-silent", "-window", window, image], check=True, timeout=4)
         return subprocess.check_output(["convert", image, "-depth", "8", "rgb:-"], timeout=4)
 
-    if phase == "desktop":
+    if phase in ("desktop", "launcher"):
         icd = next(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
         env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd))
-        start("gpui", "target/debug/alpenglowed", "--open-settings", "--demo-layout")
+        args = ["--query=!shrug"] if phase == "launcher" else ["--open-settings", "--demo-layout"]
+        start(phase + "-gpui", "target/debug/alpenglowed", *args)
+        log = OUT / f"{phase}-gpui.log"
+        secondary = b"alpenglowed-launcher" if phase == "launcher" else b"alpenglowed-settings"
 
         def capture(step, index):
-            log = OUT / "gpui.log"
-            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index), "painted", 20)
+            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, secondary), "painted", 20)
+
+        if phase == "launcher":
+            capture("launcher", 1)
+            subprocess.run(["xdotool", "windowfocus", "--sync", window, "key", "Return"], check=True, timeout=5)
+            wait("copied", lambda: b".set_selection(" in log.read_bytes(), True)
+            # Paste into a different Wayland client, not GPUI's own cached selection.
+            pasted = Path(runtime) / "pasted"
+            start("paste", "foot", "-a", "smoke-paste", "-o", "csd.preferred=none",
+                  "sh", "-c", 'stty raw -echo && exec cat > "$1"', "sh", pasted)
+            wait("paste-ready", lambda: pasted.exists() and b".selection(wl_data_offer" in
+                 (OUT / "paste.log").read_bytes(), True)
+            subprocess.run(["xdotool", "key", "ctrl+shift+v"], check=True, timeout=5)
+            wait("pasted", pasted.read_bytes, "¯\\_(ツ)_/¯".encode())
+            return
 
         # Settings must come forward on its own, not because the test raised it.
         capture("desktop-settings", 1)
@@ -175,7 +191,7 @@ def smoke(phase, runtime, cleanup):
 
 if __name__ == "__main__":
     OUT.mkdir(parents=True, exist_ok=True)
-    for phase in ("layout", "desktop"):
+    for phase in ("layout", "desktop", "launcher"):
         with tempfile.TemporaryDirectory(dir="/tmp") as runtime, ExitStack() as cleanup:
             try:
                 smoke(phase, runtime, cleanup)

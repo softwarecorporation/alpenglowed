@@ -308,6 +308,7 @@ impl RoverBadge {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoverPillAction {
     Plugin(PluginAction),
+    Copy(String),
     EnterSubmenu(ViewMode),
     Browser(plugin::BrowserCommand),
     RunInlineTerminal(String),
@@ -328,10 +329,25 @@ pub struct RoverPill {
 }
 
 impl RoverPill {
+    fn snippet(title: String, bang: &str, expanded: String) -> Self {
+        Self {
+            badge: RoverBadge::Command,
+            title,
+            subtitle: format!("{bang}  {}", expanded.replace('\n', " ")),
+            section: "Snippets",
+            kind_label: "Snippet",
+            icon_glyph: "{}",
+            icon_bg: TC_ICON_SURFACE,
+            running: false,
+            keycaps: Vec::new(),
+            action: RoverPillAction::Copy(expanded),
+        }
+    }
+
     pub fn primary_verb(&self) -> &'static str {
         match self.kind_label {
             "Application" => "Open Application",
-            "Snippet" => "Paste Snippet",
+            "Snippet" => "Copy Snippet",
             "Quicklink" => "Open in Browser",
             "Calculator" => "Copy Answer",
             _ => "Open Command",
@@ -973,20 +989,7 @@ impl DesktopModel {
             }
             for m in plugin::TEXT_MACROS.iter().take(4) {
                 let expanded = plugin::expand_macro_template(m.template, "");
-                let preview = expanded.replace('\n', " ");
-                let copy_cmd = format!("printf %s {}", plugin::shell_single_quote(&expanded));
-                pills.push(RoverPill {
-                    badge: RoverBadge::Command,
-                    title: m.name.to_string(),
-                    subtitle: format!("{}  {preview}", m.bang),
-                    section: "Snippets",
-                    kind_label: "Snippet",
-                    icon_glyph: "{}",
-                    icon_bg: TC_ICON_SURFACE,
-                    running: false,
-                    keycaps: Vec::new(),
-                    action: RoverPillAction::Plugin(PluginAction::Shell { command: copy_cmd }),
-                });
+                pills.push(RoverPill::snippet(m.name.to_string(), m.bang, expanded));
             }
             self.pills = pills;
             self.selected_pill = 0;
@@ -1023,20 +1026,7 @@ impl DesktopModel {
 
         if self.offsets.has_macro {
             if let Some((name, bang, expanded)) = plugin::resolve_text_macro(trimmed) {
-                let preview = expanded.replace('\n', " ");
-                let copy_cmd = format!("printf %s {}", plugin::shell_single_quote(&expanded));
-                pills.push(RoverPill {
-                    badge: RoverBadge::Command,
-                    title: name,
-                    subtitle: format!("{bang}  {preview}"),
-                    section: "Snippets",
-                    kind_label: "Snippet",
-                    icon_glyph: "{}",
-                    icon_bg: TC_ICON_SURFACE,
-                    running: false,
-                    keycaps: Vec::new(),
-                    action: RoverPillAction::Plugin(PluginAction::Shell { command: copy_cmd }),
-                });
+                pills.push(RoverPill::snippet(name, &bang, expanded));
             }
         } else if trimmed.starts_with('!') || trimmed.starts_with(';') {
             let prefix = trimmed.trim_start_matches(['!', ';']).to_lowercase();
@@ -1047,20 +1037,7 @@ impl DesktopModel {
                     || m.name.to_lowercase().contains(&prefix)
                 {
                     let expanded = plugin::expand_macro_template(m.template, "");
-                    let preview = expanded.replace('\n', " ");
-                    let copy_cmd = format!("printf %s {}", plugin::shell_single_quote(&expanded));
-                    pills.push(RoverPill {
-                        badge: RoverBadge::Command,
-                        title: m.name.to_string(),
-                        subtitle: format!("{}  {preview}", m.bang),
-                        section: "Snippets",
-                        kind_label: "Snippet",
-                        icon_glyph: "{}",
-                        icon_bg: TC_ICON_SURFACE,
-                        running: false,
-                        keycaps: Vec::new(),
-                        action: RoverPillAction::Plugin(PluginAction::Shell { command: copy_cmd }),
-                    });
+                    pills.push(RoverPill::snippet(m.name.to_string(), m.bang, expanded));
                 }
             }
             let bang_rows: &[(&str, &str, &str)] = &[
@@ -1127,10 +1104,9 @@ impl DesktopModel {
 
         if self.offsets.has_calc {
             if let Some(eval) = plugin::evaluate_calculator(trimmed) {
-                let copy_cmd = format!("printf %s {}", plugin::shell_single_quote(&eval));
                 pills.push(RoverPill {
                     badge: RoverBadge::Calc,
-                    title: eval,
+                    title: eval.clone(),
                     subtitle: trimmed.to_string(),
                     section: "Calculator",
                     kind_label: "Calculator",
@@ -1138,7 +1114,7 @@ impl DesktopModel {
                     icon_bg: TC_ICON_SURFACE,
                     running: false,
                     keycaps: Vec::new(),
-                    action: RoverPillAction::Plugin(PluginAction::Shell { command: copy_cmd }),
+                    action: RoverPillAction::Copy(eval),
                 });
             }
         }
@@ -1483,6 +1459,11 @@ impl DesktopModel {
         }
         self.runner.record_recent(&pill.title);
         match pill.action {
+            RoverPillAction::Copy(text) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                self.last_action = format!("Copied {}", pill.title);
+                self.changed(cx);
+            }
             RoverPillAction::EnterSubmenu(mode) => {
                 self.set_view_mode(mode, cx);
             }
