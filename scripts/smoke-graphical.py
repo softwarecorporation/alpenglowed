@@ -32,17 +32,18 @@ def swatches(frame):
     return "/".join("".join(color(x, y) for x in xs) for y in ys)
 
 
-def gpui_status(pixels, log, index, titles):
+def gpui_status(pixels, log, index, app_ids):
     # GPUI creates the fullscreen desktop first, then Settings or the launcher. Ignore cursor surfaces.
     roots = re.findall(rb"\.get_xdg_surface\([^,\n]+, wl_surface[@#](\d+)\)", log)
     keys = re.findall(rb"wl_keyboard[@#]\d+\.(enter|leave)\(\d+, wl_surface[@#](\d+)", log)
+    identities = re.findall(rb'\.set_app_id\("([^"]+)"\)', log)
     red = pixels[::3]
     levels, peak = len(set(red)), max(red, default=0)
-    if (all(title in log for title in titles)
-            and len(roots) == len(titles) and keys[-1:] == [(b"enter", roots[index])]
+    if (all(app_id in identities for app_id in app_ids)
+            and len(roots) == len(app_ids) and keys[-1:] == [(b"enter", roots[index])]
             and levels > 32 and peak > 160):
         return "painted"
-    return f"surfaces={roots}, keyboard={keys[-1:]}, red levels={levels}, peak={peak}"
+    return f"apps={identities}, surfaces={roots}, keyboard={keys[-1:]}, red levels={levels}, peak={peak}"
 
 
 def screen_words(step, threshold="35%"):
@@ -121,16 +122,16 @@ def smoke(phase, runtime, cleanup):
     if phase in ("desktop", "launcher", "browser"):
         icd = next(Path("/usr/share/vulkan/icd.d").glob("lvp_icd*.json"))
         env.update(VK_DRIVER_FILES=str(icd), VK_ICD_FILENAMES=str(icd))
-        args, titles = {
+        args, app_ids = {
             "desktop": (["--open-settings", "--demo-layout"], [b"alpenglowed-desktop", b"alpenglowed-settings"]),
             "launcher": (["--query=!shrug"], [b"alpenglowed-desktop", b"alpenglowed-launcher"]),
-            "browser": (["--browser"], [b"Alpenglow Browser"]),
+            "browser": (["--browser"], [b"alpenglowed-browser"]),
         }[phase]
         start(phase + "-gpui", "target/debug/alpenglowed", *args)
         log = OUT / f"{phase}-gpui.log"
 
         def capture(step, index):
-            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, titles), "painted", 20)
+            wait(step, lambda: gpui_status(frame(step), log.read_bytes(), index, app_ids), "painted", 20)
 
         if phase == "browser":
             capture("browser", 0)

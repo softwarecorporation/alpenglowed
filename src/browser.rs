@@ -2468,6 +2468,7 @@ pub fn open_browser_window(initial_url: Option<String>, cx: &mut App) {
     ensure_regular_activation_policy();
 
     let options = WindowOptions {
+        app_id: Some("alpenglowed-browser".into()),
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: Point::new(px(100.), px(60.)),
             size: Size {
