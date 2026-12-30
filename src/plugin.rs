@@ -2790,6 +2790,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
         }
         fn parse_expr(&mut self) -> CalcResult {
             let mut lhs = self.parse_term()?;
+            let mut correction = 0.0;
             loop {
                 self.skip_ws();
                 if self.pos >= self.bytes.len() {
@@ -2798,14 +2799,34 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 match self.bytes[self.pos] {
                     op @ (b'+' | b'-') => {
                         self.pos += 1;
-                        lhs = lhs.binary(op, self.parse_term()?)?;
+                        let rhs = self.parse_term()?;
+                        let sum = lhs.binary(op, rhs)?;
                         // Finish checking nesting and overflow before allowing the fallback.
-                        self.inexact_sum |= matches!(lhs, Number::Float(_));
+                        if let Number::Float(total) = sum {
+                            self.inexact_sum = true;
+                            // Neumaier summation keeps the low part when a later term
+                            // cancels the large one. Fractional powers cannot use bc.
+                            let a = lhs.value();
+                            let b = if op == b'+' {
+                                rhs.value()
+                            } else {
+                                -rhs.value()
+                            };
+                            correction += if a.abs() >= b.abs() {
+                                (a - total) + b
+                            } else {
+                                (b - total) + a
+                            };
+                        }
+                        lhs = sum;
                     }
                     _ => break,
                 }
             }
-            Ok(lhs)
+            match lhs {
+                Number::Float(total) => Number::finite(total + correction),
+                _ => Ok(lhs),
+            }
         }
         fn parse_term(&mut self) -> CalcResult {
             let mut lhs = self.parse_power()?;
@@ -3637,6 +3658,9 @@ mod tests {
         let matcher = SkimMatcherV2::default();
         for (expr, expected) in [
             ("2^0.5+1", "2.414214"),
+            ("10^17+1^0.5-10^17", "1"),
+            ("2^0.5-10^17+10^17", "1.414214"),
+            ("(10^17-9^0.5-10^17)*2", "-6"),
             ("4^0.5+1", "3"),
             ("1-9^(1/2)", "-2"),
             ("4^-0.5+1", "1.5"),
