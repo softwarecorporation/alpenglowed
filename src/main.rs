@@ -344,7 +344,38 @@ impl RoverPill {
         }
     }
 
+    fn browser(
+        title: &str,
+        subtitle: String,
+        icon_glyph: &'static str,
+        icon_bg: u32,
+        keycaps: Vec<&'static str>,
+        command: plugin::BrowserCommand,
+    ) -> Self {
+        Self {
+            badge: RoverBadge::Url,
+            title: title.to_string(),
+            subtitle,
+            section: "Quicklinks",
+            kind_label: "Quicklink",
+            icon_glyph,
+            icon_bg,
+            running: false,
+            keycaps,
+            action: RoverPillAction::Browser(command),
+        }
+    }
+
     pub fn primary_verb(&self) -> &'static str {
+        if let RoverPillAction::Browser(command) = &self.action {
+            return match command {
+                plugin::BrowserCommand::Share => "Copy Address",
+                plugin::BrowserCommand::Search { .. } => "Search",
+                plugin::BrowserCommand::Navigate(_) => "Open in Browser",
+                plugin::BrowserCommand::NewTab => "New Tab",
+                _ => "Run Command",
+            };
+        }
         match self.kind_label {
             "Application" => "Open Application",
             "Snippet" => "Copy Snippet",
@@ -719,6 +750,7 @@ struct ExternalBarState {
 impl DesktopModel {
     fn new(
         options: UiOptions,
+        cx: &mut Context<Self>,
         #[cfg(feature = "compositor")] compositor_rx: Option<
             std::sync::mpsc::Receiver<compositor::CompositorEvent>,
         >,
@@ -775,7 +807,7 @@ impl DesktopModel {
             #[cfg(feature = "compositor")]
             compositor_surfaces: std::collections::HashMap::new(),
         };
-        desktop.prepare_view(options.initial_view_mode);
+        desktop.prepare_view(options.initial_view_mode, cx);
         desktop.refresh_runner();
         desktop
     }
@@ -787,14 +819,26 @@ impl DesktopModel {
         self.changed(cx);
     }
 
-    fn prepare_view(&mut self, mode: ViewMode) {
+    fn prepare_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         self.view_mode = mode;
         if mode == ViewMode::Terminal && self.terminal.is_none() {
             self.terminal = terminal::TerminalConsole::spawn();
-            if let Some(ref term) = self.terminal {
-                if term.blocks().is_empty() {
-                    term.seed_demo_blocks();
-                }
+            if let Some(term) = &self.terminal {
+                term.on_change(cx, |desktop, cx| {
+                    if desktop
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|term| !term.is_alive())
+                    {
+                        if desktop.view_mode == ViewMode::Terminal {
+                            desktop.close_terminal(cx);
+                            return;
+                        }
+                        desktop.terminal = None;
+                    }
+                    cx.notify();
+                    cx.emit(DesktopEvent::Changed);
+                });
             } else {
                 self.last_action = "Terminal: spawn failed".to_string();
                 self.view_mode = ViewMode::Main;
@@ -809,7 +853,7 @@ impl DesktopModel {
     }
 
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        self.prepare_view(mode);
+        self.prepare_view(mode, cx);
         self.show_actions = false;
         self.show_app_menu = false;
         self.selected_action = 0;
@@ -824,14 +868,13 @@ impl DesktopModel {
             _ => ViewMode::Main,
         };
         self.last_action = format!("Category: {}", category.label());
-        self.prepare_view(mode);
+        self.prepare_view(mode, cx);
         if mode == ViewMode::Main {
             self.active_category = category;
         }
         match category {
-            BarCategory::Clipboard => self.query = "clipboard".to_string(),
             BarCategory::Notes => self.query = "note".to_string(),
-            BarCategory::Terminal => self.query.clear(),
+            BarCategory::Clipboard | BarCategory::Terminal => self.query.clear(),
             _ => {}
         }
         self.refresh_runner();
@@ -866,8 +909,9 @@ impl DesktopModel {
         let query = self.query.trim();
         self.runner.query = match self.view_mode {
             ViewMode::ClipboardHistory if query.is_empty() => "clipboard".to_string(),
+            ViewMode::ClipboardHistory => format!("clipboard {query}"),
             ViewMode::FileSearch if !query.starts_with('/') => format!("/{query}"),
-            ViewMode::Terminal => String::new(),
+            ViewMode::Terminal | ViewMode::Browser => String::new(),
             _ => self.query.clone(),
         };
         let windows = self.focus_targets();
@@ -961,35 +1005,87 @@ impl DesktopModel {
             return;
         }
 
-        if matches!(self.view_mode, ViewMode::Browser) && trimmed.is_empty() {
-            let bang_rows: &[(&str, &str, &str)] = &[
-                ("Search DuckDuckGo", "!ddg", "https://duckduckgo.com"),
-                ("Search GitHub", "!gh", "https://github.com"),
-                ("Search Rust Docs", "!rs", "https://docs.rs"),
-                ("Search Crates", "!crates", "https://crates.io"),
-                ("Search Wikipedia", "!wiki", "https://en.wikipedia.org"),
-                ("Search YouTube", "!yt", "https://www.youtube.com"),
-                ("Search Arch Wiki", "!arch", "https://wiki.archlinux.org"),
-            ];
-            for (title, bang, url) in bang_rows {
-                pills.push(RoverPill {
-                    badge: RoverBadge::Url,
-                    title: (*title).to_string(),
-                    subtitle: (*bang).to_string(),
-                    section: "Quicklinks",
-                    kind_label: "Quicklink",
-                    icon_glyph: "🔗",
-                    icon_bg: TC_ICON_SURFACE,
-                    running: false,
-                    keycaps: Vec::new(),
-                    action: RoverPillAction::Browser(plugin::BrowserCommand::Navigate(
-                        (*url).to_string(),
-                    )),
-                });
+        if self.view_mode == ViewMode::Browser {
+            use plugin::BrowserCommand;
+            let command = plugin::parse_browser_command(trimmed).unwrap_or_else(|| {
+                if trimmed.is_empty() {
+                    BrowserCommand::Navigate(self.browser.active_url().to_string())
+                } else {
+                    BrowserCommand::Search {
+                        engine_name: "duckduckgo".into(),
+                        query: trimmed.to_string(),
+                    }
+                }
+            });
+            let (title, detail) = match &command {
+                BrowserCommand::Navigate(url) => ("Open in Alpenglow Browser", url.clone()),
+                BrowserCommand::Search { engine_name, query } => (
+                    "Open in Alpenglow Browser",
+                    plugin::browser_search_url(engine_name, query),
+                ),
+                BrowserCommand::Share => ("Copy Address", self.browser.active_url().to_string()),
+                _ => (
+                    "Browser Command",
+                    plugin::browser_hint_for(trimmed).unwrap_or_default(),
+                ),
+            };
+            pills.push(RoverPill::browser(
+                title,
+                detail,
+                "globe",
+                0x60a5fa,
+                vec!["↵"],
+                command,
+            ));
+            for (title, engine, bang, icon, color) in [
+                (
+                    "Search DuckDuckGo",
+                    "duckduckgo",
+                    "!ddg",
+                    "magnifyingglass",
+                    0x34d399,
+                ),
+                (
+                    "Search GitHub",
+                    "github",
+                    "!gh",
+                    "doc.text.magnifyingglass",
+                    0xa78bfa,
+                ),
+                ("Search Docs.rs", "docs.rs", "!rs", "doc.on.doc", 0xf59e0b),
+            ] {
+                pills.push(RoverPill::browser(
+                    title,
+                    trimmed.to_string(),
+                    icon,
+                    color,
+                    vec![bang],
+                    BrowserCommand::Search {
+                        engine_name: engine.to_string(),
+                        query: trimmed.to_string(),
+                    },
+                ));
             }
-            for m in plugin::TEXT_MACROS.iter().take(4) {
-                let expanded = plugin::expand_macro_template(m.template, "");
-                pills.push(RoverPill::snippet(m.name.to_string(), m.bang, expanded));
+            pills.push(RoverPill::browser(
+                "New Tab",
+                "Open a blank page".into(),
+                "plus",
+                0x94a3b8,
+                vec![],
+                BrowserCommand::NewTab,
+            ));
+            if !matches!(
+                pills[0].action,
+                RoverPillAction::Browser(BrowserCommand::Share)
+            ) {
+                pills.push(RoverPill::browser(
+                    "Copy Address",
+                    self.browser.active_url().to_string(),
+                    "doc.on.doc",
+                    0x94a3b8,
+                    vec![],
+                    BrowserCommand::Share,
+                ));
             }
             self.pills = pills;
             self.selected_pill = 0;
@@ -998,8 +1094,9 @@ impl DesktopModel {
 
         if self.offsets.has_terminal {
             let cmd = trimmed
-                .strip_prefix('>')
-                .or_else(|| trimmed.strip_prefix('!'))
+                .strip_prefix(">'")
+                .or_else(|| trimmed.strip_prefix('>'))
+                .or_else(|| trimmed.strip_prefix("! "))
                 .map(str::trim)
                 .unwrap_or("");
             let display_cmd = if cmd.is_empty() {
@@ -1028,7 +1125,7 @@ impl DesktopModel {
             if let Some((name, bang, expanded)) = plugin::resolve_text_macro(trimmed) {
                 pills.push(RoverPill::snippet(name, &bang, expanded));
             }
-        } else if trimmed.starts_with('!') || trimmed.starts_with(';') {
+        } else if self.view_mode == ViewMode::Main && trimmed.starts_with(['!', ';']) {
             let prefix = trimmed.trim_start_matches(['!', ';']).to_lowercase();
             for m in plugin::TEXT_MACROS {
                 let key = m.bang.trim_start_matches('!');
@@ -1085,20 +1182,23 @@ impl DesktopModel {
                     plugin::BrowserCommand::Search { engine_name, query } => {
                         (format!("Search {engine_name}"), query.clone())
                     }
-                    _ => ("Open in Browser".to_string(), String::new()),
+                    plugin::BrowserCommand::Share => (
+                        "Copy Address".to_string(),
+                        self.browser.active_url().to_string(),
+                    ),
+                    _ => (
+                        "Browser Command".to_string(),
+                        plugin::browser_hint_for(trimmed).unwrap_or_default(),
+                    ),
                 };
-                pills.push(RoverPill {
-                    badge: RoverBadge::Url,
-                    title,
+                pills.push(RoverPill::browser(
+                    &title,
                     subtitle,
-                    section: "Quicklinks",
-                    kind_label: "Quicklink",
-                    icon_glyph: "🔗",
-                    icon_bg: TC_ICON_SURFACE,
-                    running: false,
-                    keycaps: Vec::new(),
-                    action: RoverPillAction::Browser(cmd),
-                });
+                    "🔗",
+                    TC_ICON_SURFACE,
+                    vec![],
+                    cmd,
+                ));
             }
         }
 
@@ -1310,6 +1410,14 @@ impl DesktopModel {
         self.mode.label().to_string()
     }
 
+    fn menu_open(&self) -> bool {
+        self.show_actions || self.show_app_menu
+    }
+
+    fn first_visible_result(&self) -> usize {
+        self.selected_pill.saturating_sub(7)
+    }
+
     pub fn actions_for_selected(&self) -> Vec<ItemAction> {
         if self.show_app_menu {
             return vec![
@@ -1467,15 +1575,31 @@ impl DesktopModel {
             RoverPillAction::EnterSubmenu(mode) => {
                 self.set_view_mode(mode, cx);
             }
+            RoverPillAction::Browser(plugin::BrowserCommand::Share) => {
+                let url = self.browser.active_url().to_string();
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url));
+                self.last_action = "Copied browser address".to_string();
+                self.set_query(String::new(), cx);
+            }
             RoverPillAction::Browser(cmd) => {
-                let _ = self.browser.execute(cmd);
-                self.last_action = format!("Browser: {}", self.browser.active_url());
+                // A quicklink has already resolved the URL. Use the integrated window
+                // instead of also running the transport's external browser command.
+                let open = matches!(
+                    cmd,
+                    plugin::BrowserCommand::NewTab | plugin::BrowserCommand::Reload
+                );
+                let navigation = self.browser.execute(cmd);
+                let url = self.browser.active_url().to_string();
+                self.last_action = format!("Browser: {url}");
                 self.set_view_mode(ViewMode::Browser, cx);
+                if open || navigation.is_some() {
+                    browser::open_browser_window(Some(url), cx);
+                }
             }
             RoverPillAction::RunInlineTerminal(cmd) => {
                 self.set_view_mode(ViewMode::Terminal, cx);
                 if !cmd.is_empty() {
-                    self.terminal_write(&cmd, cx);
+                    self.terminal_write(&cmd);
                     self.changed(cx);
                 }
             }
@@ -1590,7 +1714,7 @@ impl DesktopModel {
             }
             PluginAction::Shell { command } => {
                 if self.view_mode == ViewMode::Terminal {
-                    self.terminal_write(&command, cx);
+                    self.terminal_write(&command);
                 } else {
                     self.set_last_action("Shell", command.clone());
                     let _ = Command::new("sh").arg("-c").arg(command).spawn();
@@ -1612,7 +1736,7 @@ impl DesktopModel {
                 }
             }
             PluginAction::TerminalWrite { line } => {
-                self.terminal_write(&line, cx);
+                self.terminal_write(&line);
                 self.changed(cx);
             }
             PluginAction::ClearQuery => {
@@ -1686,15 +1810,10 @@ impl DesktopModel {
         self.set_view_mode(ViewMode::Main, cx);
     }
 
-    fn terminal_write(&mut self, line: &str, cx: &mut Context<Self>) {
+    fn terminal_write(&mut self, line: &str) {
         if let Some(ref term) = self.terminal {
-            let trimmed = line.trim();
-            if trimmed == "exit" || trimmed == "quit" {
-                self.close_terminal(cx);
-            } else {
-                term.write(trimmed);
-                self.last_action = format!("$ {trimmed}");
-            }
+            term.write(line);
+            self.last_action = format!("$ {line}");
         }
     }
 }
@@ -2441,7 +2560,7 @@ impl LauncherWindow {
     }
 
     fn confirm(&mut self, cx: &mut Context<Self>) {
-        if self.desktop.read(cx).show_actions {
+        if self.desktop.read(cx).menu_open() {
             let action_id = {
                 let d = self.desktop.read(cx);
                 let actions = d.actions_for_selected();
@@ -2456,40 +2575,13 @@ impl LauncherWindow {
         }
         if self.desktop.read(cx).view_mode == ViewMode::Terminal {
             let line = self.desktop.read(cx).query.clone();
-            if !line.trim().is_empty() {
-                self.desktop.update(cx, |desktop, cx| {
+            self.desktop.update(cx, |desktop, cx| {
+                if !line.trim().is_empty() {
                     desktop.history.record(&line);
-                    desktop.set_query(String::new(), cx);
-                    desktop.apply(PluginAction::TerminalWrite { line }, cx);
-                });
-            }
-            return;
-        }
-        if self.desktop.read(cx).view_mode == ViewMode::Browser {
-            let query = self.desktop.read(cx).query.clone();
-            if !query.trim().is_empty() {
-                let cmd = plugin::parse_browser_command(&query).unwrap_or_else(|| {
-                    plugin::BrowserCommand::Search {
-                        engine_name: "duckduckgo".to_string(),
-                        query: query.trim().to_string(),
-                    }
-                });
-                let navigate = matches!(
-                    cmd,
-                    plugin::BrowserCommand::Navigate(_) | plugin::BrowserCommand::Search { .. }
-                );
-                self.desktop.update(cx, |desktop, cx| {
-                    desktop.history.record(&query);
-                    let _ = desktop.browser.execute(cmd);
-                    desktop.set_query(String::new(), cx);
-                });
-                if !navigate {
-                    return;
                 }
-            }
-            // A quicklink selected in the launcher has already resolved the URL.
-            let url = self.desktop.read(cx).browser.active_url().to_string();
-            browser::open_browser_window(Some(url), cx);
+                desktop.set_query(String::new(), cx);
+                desktop.apply(PluginAction::TerminalWrite { line }, cx);
+            });
             return;
         }
         let selected_pill = {
@@ -2522,23 +2614,19 @@ impl LauncherWindow {
     }
 
     fn select_and_confirm(&mut self, index: usize, cx: &mut Context<Self>) {
-        let pill = self.desktop.read(cx).pills.get(index).cloned();
-        if let Some(pill) = pill {
-            self.desktop.update(cx, |desktop, cx| {
+        self.desktop.update(cx, |desktop, cx| {
+            if desktop.menu_open() {
+                if let Some(action) = desktop.actions_for_selected().get(index) {
+                    desktop.execute_item_action(action.id, cx);
+                }
+                return;
+            }
+            let index = desktop.first_visible_result() + index;
+            if let Some(pill) = desktop.pills.get(index).cloned() {
                 desktop.selected_pill = index;
                 desktop.execute_pill(pill, cx);
-            });
-            return;
-        }
-        let count = self.desktop.read(cx).runner.results.len();
-        if count == 0 || index >= count {
-            return;
-        }
-        self.desktop.update(cx, |desktop, cx| {
-            desktop.runner.select(index);
-            desktop.changed(cx);
+            }
         });
-        self.confirm(cx);
     }
 
     fn delete_word(&mut self, cx: &mut Context<Self>) {
@@ -2557,7 +2645,7 @@ impl LauncherWindow {
 
     fn select_next(&mut self, cx: &mut Context<Self>) {
         self.desktop.update(cx, |desktop, cx| {
-            if desktop.show_actions {
+            if desktop.menu_open() {
                 let len = desktop.actions_for_selected().len();
                 if len > 0 {
                     desktop.selected_action = (desktop.selected_action + 1) % len;
@@ -2582,7 +2670,7 @@ impl LauncherWindow {
 
     fn select_previous(&mut self, cx: &mut Context<Self>) {
         self.desktop.update(cx, |desktop, cx| {
-            if desktop.show_actions {
+            if desktop.menu_open() {
                 let len = desktop.actions_for_selected().len();
                 if len > 0 {
                     desktop.selected_action = if desktop.selected_action == 0 {
@@ -2884,78 +2972,11 @@ impl LauncherWindow {
     }
 
     fn render_terminal_inline(&self, desktop: &DesktopModel) -> Div {
-        terminal::render_warp_terminal(desktop.terminal.as_ref(), 4)
+        terminal::render_warp_terminal(desktop.terminal.as_ref())
     }
 
-    fn render_browser_inline(&self, desktop: &DesktopModel) -> Div {
-        let q = desktop.query.trim();
-        let target_url = match plugin::parse_browser_command(q) {
-            Some(plugin::BrowserCommand::Navigate(url)) => url,
-            Some(plugin::BrowserCommand::Search { engine_name, query }) => {
-                plugin::browser_search_url(&engine_name, &query)
-            }
-            None if !q.is_empty() => plugin::browser_search_url("duckduckgo", q),
-            _ => desktop.browser.active_url().to_string(),
-        };
-
-        let actions = vec![
-            (
-                "Open in Alpenglow Browser",
-                format!("Navigate to {target_url}"),
-                icons::SfSymbol::Globe,
-                0x60a5fa,
-                vec!["↵"],
-                target_url,
-            ),
-            (
-                "Search DuckDuckGo",
-                format!("Search web for '{}'", if q.is_empty() { "..." } else { q }),
-                icons::SfSymbol::MagnifyingGlass,
-                0x34d399,
-                vec!["!ddg"],
-                plugin::browser_search_url("duckduckgo", q),
-            ),
-            (
-                "Search GitHub",
-                format!(
-                    "Search code repositories for '{}'",
-                    if q.is_empty() { "..." } else { q }
-                ),
-                icons::SfSymbol::DocTextMagnifyingGlass,
-                0xa78bfa,
-                vec!["!gh"],
-                plugin::browser_search_url("github", q),
-            ),
-            (
-                "Search Docs.rs",
-                format!(
-                    "Search Rust documentation for '{}'",
-                    if q.is_empty() { "..." } else { q }
-                ),
-                icons::SfSymbol::DocOnDoc,
-                0xf59e0b,
-                vec!["!rs"],
-                plugin::browser_search_url("docs.rs", q),
-            ),
-            (
-                "New Tab",
-                "Open a blank tab in Alpenglow Browser".to_string(),
-                icons::SfSymbol::Plus,
-                0x94a3b8,
-                vec!["⌘T"],
-                "about:blank".to_string(),
-            ),
-            (
-                "Reload Active Page",
-                "Reload current web page".to_string(),
-                icons::SfSymbol::ArrowUturnBackward,
-                0x94a3b8,
-                vec!["⌘R"],
-                desktop.browser.active_url().to_string(),
-            ),
-        ];
-
-        let engine_badge = div()
+    fn browser_engine_badge(desktop: &DesktopModel) -> Div {
+        div()
             .flex()
             .items_center()
             .justify_between()
@@ -2992,36 +3013,7 @@ impl LauncherWindow {
                             .text_color(rgb(0xe2e8f0))
                             .child(desktop.browser_engine.engine_name.clone()),
                     ),
-            );
-
-        div()
-            .w_full()
-            .px(px(8.))
-            .pt(px(4.))
-            .pb(px(8.))
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(engine_badge)
-            .children(actions.into_iter().enumerate().map(
-                |(idx, (title, sub, icon, color, keys, target))| {
-                    let selected = idx == desktop.selected_pill.min(5);
-                    components::list_row(
-                        SharedString::from(format!("browser-action-{idx}")),
-                        selected,
-                        icon,
-                        color,
-                        false,
-                        title,
-                        Some(SharedString::from(sub.clone())),
-                        &keys,
-                        "Browser",
-                    )
-                    .on_click(move |_, _, cx| {
-                        browser::open_browser_window(Some(target.clone()), cx);
-                    })
-                },
-            ))
+            )
     }
 
     fn render_results(&self, cx: &App) -> impl IntoElement {
@@ -3029,10 +3021,6 @@ impl LauncherWindow {
 
         if desktop.view_mode == ViewMode::Terminal {
             return self.render_terminal_inline(desktop);
-        }
-
-        if desktop.view_mode == ViewMode::Browser {
-            return self.render_browser_inline(desktop);
         }
 
         if desktop.pills.is_empty() {
@@ -3058,7 +3046,17 @@ impl LauncherWindow {
             .gap(px(0.));
 
         let mut current_section: Option<&'static str> = None;
-        for (index, pill) in desktop.pills.iter().enumerate().take(8) {
+        if desktop.view_mode == ViewMode::Browser {
+            list = list.child(Self::browser_engine_badge(desktop));
+            current_section = Some("Quicklinks");
+        }
+        for (index, pill) in desktop
+            .pills
+            .iter()
+            .enumerate()
+            .skip(desktop.first_visible_result())
+            .take(8)
+        {
             if current_section != Some(pill.section) {
                 let is_first = current_section.is_none();
                 current_section = Some(pill.section);
@@ -4081,7 +4079,7 @@ impl Render for LauncherWindow {
         let desktop = self.desktop.read(cx);
         let show_status =
             cfg!(target_os = "macos") && desktop.status_bar && !desktop.external_polybar;
-        let show_popover = desktop.show_actions || desktop.show_app_menu;
+        let show_popover = desktop.menu_open();
         let active_notifs: Vec<_> = desktop
             .notifications
             .active
@@ -4406,7 +4404,7 @@ impl Render for LauncherWindow {
         .on_action(cx.listener(|this, _: &DefocusBar, window, cx| {
             let mut should_close = false;
             this.desktop.update(cx, |desktop, cx| {
-                if desktop.show_actions || desktop.show_app_menu {
+                if desktop.menu_open() {
                     desktop.show_actions = false;
                     desktop.show_app_menu = false;
                     desktop.selected_action = 0;
@@ -4954,7 +4952,7 @@ impl Render for DesktopWindow {
                     .bg(rgb(SURFACE_2))
                     .cursor_pointer()
                     .on_click(move |_, _, cx| focus_or_open_launcher(&desktop_entity, cx))
-                    .child(terminal::render_warp_terminal(desktop.terminal.as_ref(), 2)),
+                    .child(terminal::render_warp_terminal(desktop.terminal.as_ref())),
             );
         }
 
@@ -5403,9 +5401,9 @@ fn main() {
             }
             #[cfg(feature = "compositor")]
             let desktop =
-                cx.new(|_| DesktopModel::new(desktop_options, _compositor_rx, _compositor_tx));
+                cx.new(|cx| DesktopModel::new(desktop_options, cx, _compositor_rx, _compositor_tx));
             #[cfg(not(feature = "compositor"))]
-            let desktop = cx.new(|_| DesktopModel::new(desktop_options));
+            let desktop = cx.new(|cx| DesktopModel::new(desktop_options, cx));
 
             if cfg!(target_os = "macos") {
                 status_item::setup_status_item();

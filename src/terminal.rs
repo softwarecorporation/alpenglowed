@@ -1,21 +1,80 @@
 use std::collections::VecDeque;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
+use std::task::{Poll, Waker};
 use std::thread;
 use std::time::Instant;
 
 use crepuscularity_gpui::prelude::*;
 use crepuscularity_gpui::{
-    div, font, px, rgb, size, App, Context, Div, FontWeight, KeyDownEvent, SharedString, Stateful,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
+    div, font, px, rgb, size, App, Context, Div, FocusHandle, FontWeight, KeyDownEvent,
+    SharedString, Stateful, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
+    WindowKind, WindowOptions,
 };
 
 use crate::components::Theme;
 use crate::icons::{self, SfSymbol};
 
-const BLOCK_SENTINEL: &str = "__ALPENGLOW_BLOCK_END__:";
+const SHELL: &str = "sh";
+
+// Pass the driver via -c, never through stdin: a foreground `read` must receive
+// precisely the next submitted line. The reverse direction of the stdin socket
+// carries NUL-delimited command, status and PWD records, never command output.
+// Fence both output pipes before accepting a completion, including on `exit`.
+const SHELL_DRIVER: &str = r#"
+__ag_token=$1
+shift
+__ag_seq=0
+__ag_status=0
+__ag_active=
+__ag_newline='
+'
+__ag_restore() { return "$1"; }
+__ag_finish() {
+    [ -n "$__ag_active" ] || return 0
+    command printf '\036%s:%d\037\n' "$__ag_token" "$__ag_seq"
+    command printf '\036%s:%d\037\n' "$__ag_token" "$__ag_seq" >&2
+    command printf '%d\000%s\000' "$1" "$PWD" >&0
+    __ag_active=
+}
+trap '__ag_finish "$?"' 0
+while IFS= read -r __ag_source; do
+    case "$__ag_source" in *[![:space:]]*) ;; *) continue ;; esac
+    __ag_seq=$((__ag_seq + 1))
+    __ag_active=1
+    command printf '%s\000' "$__ag_source" >&0
+    if [ "$__ag_source" = clear ]; then
+        __ag_status=0
+    else
+        # Parse without executing. An unfinished quote, compound command or
+        # here-document consumes the closing brace. -v tells us whether the
+        # parser reached that line or rejected the command before it.
+        while :; do
+            if __ag_check=$(command printf '{ :\n%s\n} # %s\n' "$__ag_source" "$__ag_token" | command -p sh -nv 2>&1); then
+                __ag_restore "$__ag_status"
+                eval "$__ag_source$__ag_newline"
+                __ag_status=$?
+                break
+            fi
+            case "$__ag_check" in
+                *"$__ag_token"*)
+                    IFS= read -r __ag_more || exit 2
+                    __ag_source="$__ag_source$__ag_newline$__ag_more" ;;
+                *)
+                    command printf '%s\n' "$__ag_check" >&2
+                    __ag_status=2
+                    break ;;
+            esac
+        done
+    fi
+    __ag_finish "$__ag_status"
+done
+"#;
 
 pub fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -56,7 +115,7 @@ impl TerminalBlock {
             match self.exit_code {
                 Some(0) => "exit 0".to_string(),
                 Some(code) => format!("exit {code}"),
-                None => "done".to_string(),
+                None => "interrupted".to_string(),
             }
         }
     }
@@ -68,14 +127,63 @@ struct TerminalSharedState {
     current_cwd: String,
     git_branch: Option<String>,
     next_id: usize,
-    active_started_at: Option<Instant>,
+    alive: bool,
+    dirty: bool,
+    redraw: Option<Waker>,
+}
+
+impl TerminalSharedState {
+    fn changed(&mut self) {
+        self.dirty = true;
+        if let Some(redraw) = self.redraw.take() {
+            redraw.wake();
+        }
+    }
+
+    fn begin(&mut self, command: String) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        if command == "clear" {
+            self.blocks.clear();
+            self.flat_output.clear();
+        } else {
+            // Insert newest block at the front so the thread moves down as new commands run.
+            self.blocks.push_front(TerminalBlock {
+                id,
+                command,
+                cwd: self.current_cwd.clone(),
+                git_branch: self.git_branch.clone(),
+                output: Vec::new(),
+                exit_code: None,
+                duration_ms: None,
+                running: true,
+                collapsed: false,
+            });
+            self.blocks.truncate(64);
+        }
+        self.changed();
+        id
+    }
+
+    fn append(&mut self, id: usize, line: String) {
+        let Some(block) = self.blocks.iter_mut().find(|block| block.id == id) else {
+            return; // The user cleared the thread while this command was running.
+        };
+        if block.output.len() < 200 {
+            block.output.push(line.clone());
+        }
+        if self.flat_output.len() >= 1000 {
+            self.flat_output.pop_front();
+        }
+        self.flat_output.push_back(line);
+        self.changed();
+    }
 }
 
 pub struct TerminalConsole {
     child: Child,
     state: Arc<Mutex<TerminalSharedState>>,
     input_tx: mpsc::Sender<String>,
-    running: Arc<AtomicBool>,
 }
 
 pub fn shorten_home_path(path: &str) -> String {
@@ -93,36 +201,91 @@ pub fn shorten_home_path(path: &str) -> String {
 }
 
 pub fn detect_git_branch(cwd: &str) -> Option<String> {
-    let head_path = std::path::Path::new(cwd).join(".git/HEAD");
-    if let Ok(contents) = std::fs::read_to_string(&head_path) {
-        let trimmed = contents.trim();
-        if let Some(branch) = trimmed.strip_prefix("ref: refs/heads/") {
-            return Some(branch.to_string());
+    let root = Path::new(cwd)
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())?;
+    let mut git_dir = root.join(".git");
+    if git_dir.is_file() {
+        // Linked worktrees and submodules use a gitdir pointer, possibly relative.
+        let pointer = std::fs::read_to_string(&git_dir).ok()?;
+        git_dir = root.join(pointer.trim().strip_prefix("gitdir: ")?);
+    }
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = head.trim();
+    if let Some(branch) = head.strip_prefix("ref: refs/heads/") {
+        return Some(branch.to_owned());
+    }
+    let short = head.get(..7)?;
+    short
+        .bytes()
+        .all(|b| b.is_ascii_hexdigit())
+        .then(|| short.to_owned())
+}
+
+fn read_field(reader: &mut impl BufRead) -> Option<String> {
+    let mut field = Vec::new();
+    reader.read_until(0, &mut field).ok()?;
+    Some(String::from_utf8_lossy(field.strip_suffix(&[0])?).into_owned())
+}
+
+// The fence can immediately follow unterminated output. Match it on raw bytes
+// before doing any lossy conversion or ANSI cleanup of the user's text.
+fn drain_output(
+    reader: &mut impl BufRead,
+    state: &Mutex<TerminalSharedState>,
+    id: usize,
+    fence: &[u8],
+    stderr: bool,
+) -> bool {
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if !matches!(reader.read_until(b'\n', &mut buf), Ok(1..)) {
+            return false;
         }
-        if trimmed.len() >= 7 {
-            return Some(trimmed[..7].to_string());
+        if buf == fence {
+            return true;
+        }
+        let end = buf.strip_suffix(fence);
+        let line = end.unwrap_or_else(|| buf.strip_suffix(b"\n").unwrap_or(&buf));
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let clean = strip_ansi(&String::from_utf8_lossy(line));
+        let output = if stderr {
+            format!("err: {clean}")
+        } else {
+            clean
+        };
+        if let Ok(mut state) = state.lock() {
+            state.append(id, output);
+        }
+        if end.is_some() {
+            return true;
         }
     }
-    None
 }
 
 impl TerminalConsole {
     pub fn spawn() -> Option<Self> {
-        let mut child = Command::new("sh")
-            .stdin(Stdio::piped())
+        let initial_cwd = std::env::current_dir()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .unwrap_or_else(|| "~".to_string());
+        let (control, shell) = UnixStream::pair().ok()?;
+        let mut stdin = control.try_clone().ok()?;
+        let token = format!("{:016x}", RandomState::new().hash_one(()));
+        let mut child = Command::new(SHELL)
+            .args(["-c", SHELL_DRIVER, SHELL, &token])
+            .env("PWD", &initial_cwd)
+            .stdin(Stdio::from(OwnedFd::from(shell)))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .ok()?;
 
-        let stdout = child.stdout.take()?;
-        let stderr = child.stderr.take()?;
-        let stdin = child.stdin.take()?;
+        let mut stdout = BufReader::new(child.stdout.take()?);
+        let mut stderr = BufReader::new(child.stderr.take()?);
+        let mut control = BufReader::new(control);
 
-        let initial_cwd = std::env::current_dir()
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok())
-            .unwrap_or_else(|| "~".to_string());
         let git_branch = detect_git_branch(&initial_cwd);
 
         let state = Arc::new(Mutex::new(TerminalSharedState {
@@ -131,96 +294,62 @@ impl TerminalConsole {
             current_cwd: shorten_home_path(&initial_cwd),
             git_branch,
             next_id: 1,
-            active_started_at: None,
+            alive: true,
+            dirty: false,
+            redraw: None,
         }));
-        let running = Arc::new(AtomicBool::new(true));
         let (input_tx, input_rx) = mpsc::channel::<String>();
 
-        let state_out = state.clone();
-        let run_out = running.clone();
+        let shared = state.clone();
         thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                if !run_out.load(Ordering::Relaxed) {
+            for seq in 1u64.. {
+                let Some(command) = read_field(&mut control) else {
                     break;
-                }
-                if let Ok(line) = line {
-                    let clean = strip_ansi(&line);
-                    if let Some(rest) = clean.strip_prefix(BLOCK_SENTINEL) {
-                        let mut parts = rest.splitn(2, ':');
-                        let code = parts
-                            .next()
-                            .and_then(|c| c.parse::<i32>().ok())
-                            .unwrap_or(0);
-                        let new_pwd = parts.next().unwrap_or("").trim();
-                        if let Ok(mut g) = state_out.lock() {
-                            let elapsed =
-                                g.active_started_at.take().map(|t| t.elapsed().as_millis());
-                            if !new_pwd.is_empty() {
-                                g.git_branch = detect_git_branch(new_pwd);
-                                g.current_cwd = shorten_home_path(new_pwd);
-                            }
-                            if let Some(front) = g.blocks.front_mut() {
-                                if front.running {
-                                    front.running = false;
-                                    front.exit_code = Some(code);
-                                    front.duration_ms = elapsed;
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if let Ok(mut g) = state_out.lock() {
-                        if g.flat_output.len() >= 1000 {
-                            g.flat_output.pop_front();
-                        }
-                        g.flat_output.push_back(clean.clone());
-                        if let Some(front) = g.blocks.front_mut() {
-                            if front.output.len() < 200 {
-                                front.output.push(clean);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let state_err = state.clone();
-        let run_err = running.clone();
-        thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines() {
-                if !run_err.load(Ordering::Relaxed) {
-                    break;
-                }
-                if let Ok(line) = line {
-                    let clean = strip_ansi(&line);
-                    let formatted = format!("err: {clean}");
-                    if let Ok(mut g) = state_err.lock() {
-                        if g.flat_output.len() >= 1000 {
-                            g.flat_output.pop_front();
-                        }
-                        g.flat_output.push_back(formatted.clone());
-                        if let Some(front) = g.blocks.front_mut() {
-                            if front.output.len() < 200 {
-                                front.output.push(formatted);
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let run_in = running.clone();
-        thread::spawn(move || {
-            let mut stdin = stdin;
-            while run_in.load(Ordering::Relaxed) {
-                if let Ok(line) = input_rx.recv() {
-                    if writeln!(stdin, "{line}").is_err() {
-                        break;
-                    }
-                    let _ = stdin.flush();
+                };
+                let started = Instant::now();
+                let id = match shared.lock() {
+                    Ok(mut state) => state.begin(command),
+                    Err(_) => break,
+                };
+                let fence = format!("\x1e{token}:{seq}\x1f\n");
+                let fence = fence.as_bytes();
+                // Either pipe can fill while the other is silent. Wait for both
+                // readers before attributing any bytes to the next execution.
+                let drained = thread::scope(|scope| {
+                    let err = scope.spawn(|| drain_output(&mut stderr, &shared, id, fence, true));
+                    let out = drain_output(&mut stdout, &shared, id, fence, false);
+                    err.join().unwrap_or(false) && out
+                });
+                let elapsed = started.elapsed().as_millis();
+                let code = if drained {
+                    read_field(&mut control).and_then(|field| field.parse::<i32>().ok())
                 } else {
+                    None
+                };
+                let cwd = code.and_then(|_| read_field(&mut control));
+                let branch = cwd.as_deref().and_then(detect_git_branch);
+                let Ok(mut state) = shared.lock() else {
+                    break;
+                };
+                if let Some(block) = state.blocks.iter_mut().find(|block| block.id == id) {
+                    block.running = false;
+                    block.exit_code = code;
+                    block.duration_ms = Some(elapsed);
+                }
+                let Some(cwd) = cwd else { break };
+                state.current_cwd = shorten_home_path(&cwd);
+                state.git_branch = branch;
+                state.changed();
+            }
+            if let Ok(mut state) = shared.lock() {
+                state.alive = false;
+                state.changed();
+            }
+        });
+
+        thread::spawn(move || {
+            for line in input_rx {
+                if writeln!(stdin, "{line}").is_err() {
                     break;
                 }
             }
@@ -230,7 +359,6 @@ impl TerminalConsole {
             child,
             state,
             input_tx,
-            running,
         };
 
         if matches!(
@@ -243,48 +371,19 @@ impl TerminalConsole {
         Some(console)
     }
 
-    /// Submits a command to the shell, creating a new `TerminalBlock` at the top of the thread
-    /// and pushing older blocks down as output streams in below the command header.
+    /// Submit raw input. Only the shell knows whether this starts a command,
+    /// continues a here-document, or supplies data to a foreground program.
     pub fn write(&self, line: &str) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            return;
+        if self.is_alive() {
+            let _ = self.input_tx.send(line.to_owned());
         }
-        if trimmed == "clear" {
-            self.clear();
-            return;
-        }
-        if let Ok(mut g) = self.state.lock() {
-            let id = g.next_id;
-            g.next_id += 1;
-            let cwd = g.current_cwd.clone();
-            let git_branch = g.git_branch.clone();
-            g.active_started_at = Some(Instant::now());
-            // Insert newest block at the front so the thread moves down as new commands run.
-            g.blocks.push_front(TerminalBlock {
-                id,
-                command: trimmed.to_string(),
-                cwd,
-                git_branch,
-                output: Vec::new(),
-                exit_code: None,
-                duration_ms: None,
-                running: true,
-                collapsed: false,
-            });
-            if g.blocks.len() > 64 {
-                g.blocks.pop_back();
-            }
-        }
-        let wrapped = format!(
-            "{trimmed}\n__ag_ec=$?; printf '{BLOCK_SENTINEL}%d:%s\\n' \"$__ag_ec\" \"$PWD\""
-        );
-        let _ = self.input_tx.send(wrapped);
     }
 
     pub fn push_block(&self, block: TerminalBlock) {
         if let Ok(mut g) = self.state.lock() {
+            g.next_id = g.next_id.max(block.id.saturating_add(1));
             g.blocks.push_front(block);
+            g.changed();
         }
     }
 
@@ -324,12 +423,47 @@ impl TerminalConsole {
                 collapsed: false,
             });
             g.next_id = 3;
+            g.changed();
         }
     }
 
-    #[allow(dead_code)]
     pub fn is_alive(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
+        self.state.lock().is_ok_and(|state| state.alive)
+    }
+
+    /// Wake the owning GPUI entity when shell state changes, without polling
+    /// an idle terminal or holding a strong reference to its window.
+    pub fn on_change<T: 'static>(
+        &self,
+        cx: &mut Context<T>,
+        mut notify: impl FnMut(&mut T, &mut Context<T>) + 'static,
+    ) {
+        let shared = self.state.clone();
+        cx.spawn(async move |owner, cx| {
+            loop {
+                let alive = std::future::poll_fn(|task| {
+                    let Ok(mut state) = shared.lock() else {
+                        return Poll::Ready(false);
+                    };
+                    if state.dirty || !state.alive {
+                        state.dirty = false;
+                        Poll::Ready(state.alive)
+                    } else {
+                        state.redraw = Some(task.waker().clone());
+                        Poll::Pending
+                    }
+                })
+                .await;
+                if owner.update(cx, |owner, cx| notify(owner, cx)).is_err() || !alive {
+                    break;
+                }
+                // Coalesce bursts of output into at most one update per frame.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     pub fn output(&self) -> Vec<String> {
@@ -364,13 +498,17 @@ impl TerminalConsole {
         if let Ok(mut g) = self.state.lock() {
             g.blocks.clear();
             g.flat_output.clear();
+            g.changed();
         }
     }
 }
 
 impl Drop for TerminalConsole {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Relaxed);
+        if let Ok(mut state) = self.state.lock() {
+            state.alive = false;
+            state.changed();
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -387,8 +525,8 @@ pub fn render_terminal_block_card(block: &TerminalBlock, is_latest: bool) -> Sta
             "Running...".to_string(),
         )
     } else {
-        match block.exit_code.unwrap_or(0) {
-            0 => (
+        match block.exit_code {
+            Some(0) => (
                 0x34d399,
                 0x162b24,
                 SfSymbol::Checkmark,
@@ -397,7 +535,13 @@ pub fn render_terminal_block_card(block: &TerminalBlock, is_latest: bool) -> Sta
                     .map(|ms| format!("{ms}ms"))
                     .unwrap_or_else(|| "0ms".to_string()),
             ),
-            code => (0xf87171, 0x2e1a1d, SfSymbol::Xmark, format!("exit {code}")),
+            Some(code) => (0xf87171, 0x2e1a1d, SfSymbol::Xmark, format!("exit {code}")),
+            None => (
+                0xf87171,
+                0x2e1a1d,
+                SfSymbol::Xmark,
+                "Interrupted".to_string(),
+            ),
         }
     };
 
@@ -410,6 +554,7 @@ pub fn render_terminal_block_card(block: &TerminalBlock, is_latest: bool) -> Sta
     div()
         .id(SharedString::from(format!("terminal-block-{}", block.id)))
         .w_full()
+        .flex_shrink_0()
         .rounded(px(12.))
         .bg(rgb(0x1b1b20))
         .border_1()
@@ -491,11 +636,15 @@ pub fn render_terminal_block_card(block: &TerminalBlock, is_latest: bool) -> Sta
         .child(
             // Command Output Section directly below the command in the block
             div()
+                .id("terminal-output")
                 .w_full()
+                .overflow_x_scroll()
+                .whitespace_nowrap()
                 .px(px(12.))
                 .py(px(8.))
                 .flex()
                 .flex_col()
+                .items_start()
                 .gap(px(3.))
                 .when(block.output.is_empty(), |col| {
                     col.child(
@@ -510,7 +659,7 @@ pub fn render_terminal_block_card(block: &TerminalBlock, is_latest: bool) -> Sta
                             }),
                     )
                 })
-                .children(block.output.iter().take(8).map(|line| {
+                .children(block.output.iter().map(|line| {
                     let is_err = line.starts_with("err:") || line.contains("FAILED");
                     let is_ok = line.contains("ok.") || line.contains("passed");
                     let color = if is_err {
@@ -540,6 +689,7 @@ pub fn render_terminal_starship_header(
 ) -> Div {
     div()
         .w_full()
+        .flex_shrink_0()
         .px(px(14.))
         .pt(px(10.))
         .pb(px(6.))
@@ -651,7 +801,7 @@ pub fn render_terminal_starship_header(
                                         .font(font("Geist Mono"))
                                         .text_size(px(10.5))
                                         .text_color(rgb(0x34d399))
-                                        .child("zsh"),
+                                        .child(SHELL),
                                 ),
                         ),
                 )
@@ -709,47 +859,56 @@ pub fn render_terminal_starship_header(
 /// Reusable, importable GPUI Rich Block Terminal component.
 ///
 /// Renders the chronological thread of command blocks moving downward.
-pub fn render_warp_terminal(console: Option<&TerminalConsole>, max_blocks: usize) -> Div {
+pub fn render_warp_terminal(console: Option<&TerminalConsole>) -> Div {
     let blocks = console.map(TerminalConsole::blocks).unwrap_or_default();
 
     div()
-        .w_full()
+        .size_full()
+        .flex_1()
+        .min_h(px(0.))
         .px(px(12.))
         .pt(px(4.))
         .pb(px(8.))
         .flex()
         .flex_col()
-        .gap(px(8.))
         .child(
             // Downward-moving thread of executed command blocks
-            div().w_full().flex().flex_col().gap(px(8.)).children(
-                blocks
-                    .iter()
-                    .take(max_blocks)
-                    .enumerate()
-                    .map(|(idx, block)| render_terminal_block_card(block, idx == 0)),
-            ),
+            div()
+                .id("terminal-thread")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(
+                    blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, block)| render_terminal_block_card(block, idx == 0)),
+                ),
         )
 }
 
 /// Standalone GPUI window hosting the Rich Block Terminal (`alpenglowed terminal` / `--terminal`).
 pub struct StandaloneTerminalWindow {
     console: Option<TerminalConsole>,
+    focus_handle: FocusHandle,
     input: String,
     history: Vec<String>,
     history_idx: Option<usize>,
 }
 
 impl StandaloneTerminalWindow {
-    pub fn new() -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle);
         let console = TerminalConsole::spawn();
         if let Some(ref c) = console {
-            if c.blocks().is_empty() {
-                c.seed_demo_blocks();
-            }
+            c.on_change(cx, |_, cx| cx.notify());
         }
         Self {
             console,
+            focus_handle,
             input: String::new(),
             history: Vec::new(),
             history_idx: None,
@@ -757,16 +916,14 @@ impl StandaloneTerminalWindow {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let cmd = self.input.trim().to_string();
-        if cmd.is_empty() {
-            return;
-        }
-        self.history.insert(0, cmd.clone());
-        self.history_idx = None;
-        self.input.clear();
+        let line = std::mem::take(&mut self.input);
         if let Some(ref console) = self.console {
-            console.write(&cmd);
+            console.write(&line);
         }
+        if !line.trim().is_empty() {
+            self.history.insert(0, line);
+        }
+        self.history_idx = None;
         cx.notify();
     }
 }
@@ -774,6 +931,7 @@ impl StandaloneTerminalWindow {
 impl Render for StandaloneTerminalWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus_handle)
             .size_full()
             .rounded(px(Theme::PANEL_RADIUS))
             .bg(rgb(Theme::PANEL_SCRIM))
@@ -784,8 +942,15 @@ impl Render for StandaloneTerminalWindow {
             .flex()
             .flex_col()
             .justify_between()
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let key = event.keystroke.key.as_str();
+                if !this.console.as_ref().is_some_and(TerminalConsole::is_alive) {
+                    if key == "enter" || key == "escape" {
+                        window.remove_window();
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if key == "enter" {
                     this.submit(cx);
                     cx.stop_propagation();
@@ -812,12 +977,15 @@ impl Render for StandaloneTerminalWindow {
                 }
                 let mods = event.keystroke.modifiers;
                 if !mods.platform && !mods.control && !mods.alt {
-                    if let Some(ch) = event.keystroke.key_char.as_deref() {
-                        if ch.chars().count() == 1 && !ch.chars().all(|c| c.is_control()) {
-                            this.input.push_str(ch);
-                            cx.notify();
-                            cx.stop_propagation();
-                        }
+                    let text = event
+                        .keystroke
+                        .key_char
+                        .as_deref()
+                        .unwrap_or(if key == "space" { " " } else { key });
+                    if text.chars().count() == 1 && !text.chars().any(char::is_control) {
+                        this.input.push_str(text);
+                        cx.notify();
+                        cx.stop_propagation();
                     }
                 }
             }))
@@ -829,22 +997,23 @@ impl Render for StandaloneTerminalWindow {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child({
-                        let cwd = self
-                            .console
-                            .as_ref()
-                            .map(|c| c.current_cwd())
-                            .unwrap_or_else(|| "~".to_string());
-                        let branch = self.console.as_ref().and_then(|c| c.current_git_branch());
-                        render_terminal_starship_header(
-                            &cwd,
-                            branch.as_deref(),
+                    .child(match self.console.as_ref() {
+                        Some(console) if console.is_alive() => render_terminal_starship_header(
+                            &console.current_cwd(),
+                            console.current_git_branch().as_deref(),
                             &self.input,
                             false,
                             |_, _| {},
-                        )
+                        ),
+                        _ => div().p(px(14.)).text_color(rgb(Theme::TEXT_PRIMARY)).child(
+                            if self.console.is_some() {
+                                "Shell exited. Press Enter to close."
+                            } else {
+                                "Could not start sh. Press Enter to close."
+                            },
+                        ),
                     })
-                    .child(render_warp_terminal(self.console.as_ref(), 5)),
+                    .child(render_warp_terminal(self.console.as_ref())),
             )
     }
 }
@@ -862,7 +1031,7 @@ pub fn open_standalone_terminal_window(cx: &mut App) {
         ..Default::default()
     };
     let _ = cx.open_window(options, |window, cx| {
-        let view = cx.new(|_| StandaloneTerminalWindow::new());
+        let view = cx.new(|cx| StandaloneTerminalWindow::new(window, cx));
         window.activate_window();
         view
     });
@@ -871,6 +1040,32 @@ pub fn open_standalone_terminal_window(cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+
+    fn console() -> TerminalConsole {
+        let console = TerminalConsole::spawn().expect("spawn sh");
+        console.clear(); // Independent of the caller's demo setting.
+        console
+    }
+
+    fn wait_for(
+        console: &TerminalConsole,
+        ready: impl Fn(&[TerminalBlock]) -> bool,
+    ) -> Vec<TerminalBlock> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let blocks = console.blocks();
+            if ready(&blocks) && blocks.iter().all(|block| !block.running) {
+                return blocks;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for sh (alive={}): {blocks:?}",
+                console.is_alive()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn strip_ansi_removes_escape_sequences() {
@@ -881,6 +1076,12 @@ mod tests {
     #[test]
     fn terminal_console_creates_blocks_in_downward_thread_order() {
         let console = TerminalConsole::spawn().expect("spawn sh");
+        if !matches!(
+            std::env::var("ALPENGLOWED_TERMINAL_DEMO").as_deref(),
+            Ok("1" | "true")
+        ) {
+            assert!(console.blocks().is_empty());
+        }
         console.seed_demo_blocks();
         let blocks = console.blocks();
         assert_eq!(blocks.len(), 2);
@@ -892,25 +1093,116 @@ mod tests {
 
     #[test]
     fn terminal_write_executes_and_records_block_exit_code() {
-        let console = TerminalConsole::spawn().expect("spawn sh");
+        let console = console();
         console.write("echo hello_block_thread");
-        for _ in 0..30 {
-            let blocks = console.blocks();
-            if let Some(first) = blocks.first() {
-                if !first.running
-                    && first
-                        .output
-                        .iter()
-                        .any(|l| l.contains("hello_block_thread"))
-                {
-                    assert_eq!(first.exit_code, Some(0));
-                    return;
-                }
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let blocks = console.blocks();
-        assert!(!blocks.is_empty());
+        let blocks = wait_for(&console, |blocks| blocks.len() == 1);
         assert_eq!(blocks[0].command, "echo hello_block_thread");
+        assert_eq!(blocks[0].output, ["hello_block_thread"]);
+        assert_eq!(blocks[0].exit_code, Some(0));
+    }
+
+    #[test]
+    fn unterminated_output_and_sentinel_text_are_not_control_records() {
+        let console = console();
+        let cwd = console.current_cwd();
+        console.write("printf hello");
+        console.write("echo __ALPENGLOW_BLOCK_END__:0:/tmp; false");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 2);
+        assert_eq!(blocks[1].output, ["hello"]);
+        assert_eq!(blocks[1].exit_code, Some(0));
+        assert_eq!(blocks[0].output, ["__ALPENGLOW_BLOCK_END__:0:/tmp"]);
+        assert_eq!(blocks[0].exit_code, Some(1));
+        assert_eq!(console.current_cwd(), cwd);
+    }
+
+    #[test]
+    fn queued_commands_keep_their_streams_status_and_start_directory() {
+        let console = console();
+        let initial = console.current_cwd();
+        let branch = console.current_git_branch();
+        console.write("sleep 0.1; value=first; echo first; printf first_error >&2; false");
+        console.write("echo second:$value:$?; printf second_error >&2; cd /");
+        console.write("pwd");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 3);
+        let (first, second, third) = (&blocks[2], &blocks[1], &blocks[0]);
+        assert!(first.id < second.id && second.id < third.id);
+        assert!(blocks.iter().all(|block| block.duration_ms.is_some()));
+        assert_eq!(first.exit_code, Some(1));
+        assert_eq!(second.exit_code, Some(0));
+        assert_eq!(third.exit_code, Some(0));
+        // The two pipes have independent scheduling, but never share a block across commands.
+        for (block, stdout, stderr) in [
+            (first, "first", "err: first_error"),
+            (second, "second:first:1", "err: second_error"),
+        ] {
+            assert_eq!(block.cwd, initial);
+            assert_eq!(block.git_branch, branch);
+            assert_eq!(block.output.len(), 2);
+            assert!(block.output.iter().any(|line| line == stdout));
+            assert!(block.output.iter().any(|line| line == stderr));
+        }
+        assert_eq!(third.output, ["/"]);
+        assert_eq!(third.cwd, shorten_home_path("/"));
+        assert_eq!(console.current_cwd(), third.cwd);
+        assert_eq!(third.git_branch, detect_git_branch("/"));
+    }
+
+    #[test]
+    fn read_receives_raw_data_instead_of_an_injected_command() {
+        let console = console();
+        console.write("read answer");
+        console.write("typed_value");
+        console.write("IFS= read -r raw");
+        console.write("  spaced\\value  ");
+        console.write("read word");
+        console.write("exit");
+        console.write(r#"printf '<%s><%s><%s>\n' "$answer" "$raw" "$word""#);
+        let blocks = wait_for(&console, |blocks| blocks.len() == 4);
+        assert_eq!(blocks[0].output, ["<typed_value><  spaced\\value  ><exit>"]);
+        assert!(blocks.iter().all(|block| block.exit_code == Some(0)));
+    }
+
+    #[test]
+    fn here_document_preserves_empty_and_literal_input_lines() {
+        let console = console();
+        for line in ["cat <<'EOF'", "  $HOME  ", "", "clear", "EOF", "echo next"] {
+            console.write(line);
+        }
+        let blocks = wait_for(&console, |blocks| blocks.len() == 2);
+        assert_eq!(blocks[1].command, "cat <<'EOF'");
+        assert_eq!(blocks[1].output, ["  $HOME  ", "", "clear"]);
+        assert_eq!(blocks[1].exit_code, Some(0));
+        assert_eq!(blocks[0].output, ["next"]);
+    }
+
+    #[test]
+    fn exit_stops_the_console_and_rejects_further_input() {
+        let console = console();
+        console.write("exit 7");
+        let blocks = wait_for(&console, |blocks| !console.is_alive() && blocks.len() == 1);
+        assert_eq!(blocks[0].exit_code, Some(7));
+        console.write("echo should_not_run");
+        assert_eq!(console.blocks(), blocks);
+    }
+
+    #[test]
+    fn nested_directory_resolves_the_worktree_head() {
+        let temp = std::env::temp_dir().join(format!(
+            "alpenglowed-branch-{:x}",
+            RandomState::new().hash_one(())
+        ));
+        std::fs::create_dir(&temp).unwrap();
+        let nested = temp.join("project/src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir(temp.join("metadata")).unwrap();
+        std::fs::write(temp.join("project/.git"), "gitdir: ../metadata\n").unwrap();
+        std::fs::write(
+            temp.join("metadata/HEAD"),
+            "ref: refs/heads/topic/terminal\n",
+        )
+        .unwrap();
+        let branch = detect_git_branch(nested.to_str().unwrap());
+        std::fs::remove_dir_all(&temp).unwrap();
+        assert_eq!(branch.as_deref(), Some("topic/terminal"));
     }
 }

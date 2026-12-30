@@ -6,11 +6,11 @@ use fuzzy_matcher::FuzzyMatcher;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::io::{Read, Write};
-#[cfg(feature = "full")]
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-#[cfg(feature = "full")]
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,7 +72,6 @@ impl PluginRegistry {
         };
         registry.register(Box::new(EmojiPlugin));
         registry.register(Box::new(FileSearchPlugin));
-        registry.register(Box::new(ClipboardPlugin));
         registry.register(Box::new(ShellPlugin));
         registry.register(Box::new(CalculatorPlugin));
         registry.register(Box::new(WindowModePlugin));
@@ -124,6 +123,9 @@ impl PluginRegistry {
         matcher: &SkimMatcherV2,
         windows: &[WindowTarget],
     ) -> Vec<PluginResult> {
+        if clipboard_search(query).is_some() {
+            return ClipboardPlugin.query(query, matcher);
+        }
         let mut results = self
             .plugins
             .iter()
@@ -339,37 +341,65 @@ impl Plugin for EmojiPlugin {
 
 struct FileSearchPlugin;
 
-fn cached_searchable_files() -> &'static [String] {
-    static FILES: OnceLock<Vec<String>> = OnceLock::new();
-    FILES.get_or_init(|| {
-        let mut out = Vec::new();
-        let mut roots = Vec::new();
-        if let Ok(cwd) = std::env::current_dir() {
-            roots.push(cwd);
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            roots.push(std::path::PathBuf::from(home));
-        }
-        for root in roots {
-            collect_files_bounded(&root, 2, &mut out, 600);
-        }
-        out.sort();
-        out.dedup();
-        out
-    })
+struct FileSnapshot {
+    scanned_at: Instant,
+    paths: Arc<[String]>,
 }
 
-fn collect_files_bounded(dir: &std::path::Path, depth: usize, out: &mut Vec<String>, limit: usize) {
-    if out.len() >= limit {
+fn cached_searchable_files() -> Arc<[String]> {
+    static FILES: Mutex<Option<FileSnapshot>> = Mutex::new(None);
+    let mut cache = FILES.lock().unwrap_or_else(|err| err.into_inner());
+    let roots = std::env::current_dir()
+        .into_iter()
+        .chain(std::env::var_os("HOME").map(PathBuf::from));
+    searchable_files_at(&mut cache, Instant::now(), roots)
+}
+
+fn searchable_files_at(
+    cache: &mut Option<FileSnapshot>,
+    now: Instant,
+    roots: impl IntoIterator<Item = PathBuf>,
+) -> Arc<[String]> {
+    if let Some(snapshot) = cache {
+        if now.duration_since(snapshot.scanned_at) < Duration::from_secs(5) {
+            return Arc::clone(&snapshot.paths);
+        }
+    }
+    let mut paths = Vec::new();
+    // Even a tree of empty directories or ignored entries must have a finite scan budget.
+    let mut entries_left = 2_400;
+    for root in roots {
+        collect_files_bounded(&root, 2, &mut paths, &mut entries_left);
+    }
+    paths.sort();
+    paths.dedup();
+    let paths: Arc<[String]> = paths.into();
+    *cache = Some(FileSnapshot {
+        scanned_at: now,
+        paths: Arc::clone(&paths),
+    });
+    paths
+}
+
+fn collect_files_bounded(
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<String>,
+    entries_left: &mut usize,
+) {
+    const MAX_FILES: usize = 600;
+    if out.len() >= MAX_FILES || *entries_left == 0 {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        if out.len() >= limit {
+    for entry in entries {
+        if out.len() >= MAX_FILES || *entries_left == 0 {
             break;
         }
+        *entries_left -= 1;
+        let Ok(entry) = entry else { continue };
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
@@ -380,7 +410,7 @@ fn collect_files_bounded(dir: &std::path::Path, depth: usize, out: &mut Vec<Stri
         if path.is_file() {
             out.push(path.display().to_string());
         } else if depth > 0 && path.is_dir() {
-            collect_files_bounded(&path, depth - 1, out, limit);
+            collect_files_bounded(&path, depth - 1, out, entries_left);
         }
     }
 }
@@ -407,9 +437,9 @@ impl Plugin for FileSearchPlugin {
             .map(|output| String::from_utf8_lossy(&output.stdout))
             .unwrap_or_default();
         let mut paths: Vec<&str> = stdout.lines().filter(|path| !path.is_empty()).collect();
-        let from_cache = paths.is_empty();
-        if from_cache {
-            paths.extend(cached_searchable_files().iter().map(String::as_str));
+        let cached = paths.is_empty().then(cached_searchable_files);
+        if let Some(files) = &cached {
+            paths.extend(files.iter().map(String::as_str));
         }
 
         let mut results: Vec<PluginResult> = paths
@@ -422,7 +452,7 @@ impl Plugin for FileSearchPlugin {
                 matcher
                     .fuzzy_match(filename, search)
                     .or_else(|| matcher.fuzzy_match(path, search))
-                    .or((!from_cache).then_some(1))
+                    .or(cached.is_none().then_some(1))
                     .map(|score| PluginResult {
                         plugin_id: self.id().to_string(),
                         title: filename.to_string(),
@@ -442,48 +472,28 @@ impl Plugin for FileSearchPlugin {
 
 struct ClipboardPlugin;
 
+fn clipboard_search(query: &str) -> Option<&str> {
+    let query = query.trim();
+    let (command, term) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+    ["clipboard", "clip", "paste", "cb"]
+        .iter()
+        .any(|alias| command.eq_ignore_ascii_case(alias))
+        .then(|| term.trim_start())
+}
+
 impl Plugin for ClipboardPlugin {
     fn id(&self) -> &str {
         "clipboard"
     }
 
     fn query(&self, query: &str, matcher: &SkimMatcherV2) -> Vec<PluginResult> {
-        let search = query.trim().to_lowercase();
-        if !search.starts_with("clip") && !search.starts_with("paste") && !search.starts_with("cb")
-        {
+        let Some(search) = clipboard_search(query) else {
             return Vec::new();
-        }
+        };
 
         let output = Command::new("cliphist").arg("list").output().ok();
         if let Some(o) = output.filter(|o| o.status.success()) {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let mut results: Vec<PluginResult> = stdout
-                .lines()
-                .take(10)
-                .filter_map(|line| {
-                    let (id, preview) = line.split_once('\t')?;
-                    let preview = preview.trim();
-                    if preview.is_empty() {
-                        return None;
-                    }
-                    let quoted_id = shell_single_quote(id.trim());
-                    let score = matcher.fuzzy_match(preview, &search).unwrap_or(1);
-                    Some(PluginResult {
-                        plugin_id: self.id().to_string(),
-                        title: preview.chars().take(60).collect(),
-                        subtitle: "clipboard".to_string(),
-                        score,
-                        action: PluginAction::Shell {
-                            command: format!(
-                                "cliphist decode {quoted_id} | wl-copy 2>/dev/null || cliphist decode {quoted_id} | xclip -selection clipboard"
-                            ),
-                        },
-                    })
-                })
-                .collect();
-            results.sort_by_key(|r| std::cmp::Reverse(r.score));
-            results.truncate(6);
-            return results;
+            return self.history_results(&String::from_utf8_lossy(&o.stdout), search, matcher);
         }
 
         let current = Command::new("wl-paste")
@@ -497,17 +507,79 @@ impl Plugin for ClipboardPlugin {
                     .ok()
                     .filter(|o| o.status.success())
             });
-        if let Some(o) = current {
-            let text = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            if !text.is_empty() {
-                return vec![PluginResult {
-                    plugin_id: self.id().to_string(),
-                    title: text.chars().take(60).collect(),
-                    subtitle: "clipboard (current)".to_string(),
-                    score: 100,
-                    action: PluginAction::None,
-                }];
+        let text = current
+            .as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout))
+            .unwrap_or_default();
+        self.current_results(&text, search, matcher)
+    }
+}
+
+impl ClipboardPlugin {
+    fn history_results(
+        &self,
+        history: &str,
+        search: &str,
+        matcher: &SkimMatcherV2,
+    ) -> Vec<PluginResult> {
+        const LIMIT: usize = 6;
+        let mut matches = Vec::new();
+        for (id, preview) in history.lines().filter_map(|line| line.split_once('\t')) {
+            let preview = preview.trim();
+            if preview.is_empty() {
+                continue;
             }
+            let score = if search.is_empty() {
+                1
+            } else if let Some(score) = matcher.fuzzy_match(preview, search) {
+                score
+            } else {
+                continue;
+            };
+            // Keep the best six matches, preserving cliphist order for ties.
+            let rank = matches.partition_point(|(other, _, _)| *other >= score);
+            if rank < LIMIT {
+                matches.insert(rank, (score, id, preview));
+                matches.truncate(LIMIT);
+            }
+            if search.is_empty() && matches.len() == LIMIT {
+                break;
+            }
+        }
+        matches.into_iter().map(|(score, id, preview)| {
+            let quoted_id = shell_single_quote(id.trim());
+            PluginResult {
+                plugin_id: self.id().to_string(),
+                title: preview.chars().take(60).collect(),
+                subtitle: "clipboard".to_string(),
+                score,
+                action: PluginAction::Shell {
+                    command: format!(
+                        "cliphist decode {quoted_id} | wl-copy 2>/dev/null || cliphist decode {quoted_id} | xclip -selection clipboard"
+                    ),
+                },
+            }
+        }).collect()
+    }
+
+    fn current_results(
+        &self,
+        text: &str,
+        search: &str,
+        matcher: &SkimMatcherV2,
+    ) -> Vec<PluginResult> {
+        let text = text.trim();
+        if !search.is_empty() && matcher.fuzzy_match(text, search).is_none() {
+            return Vec::new();
+        }
+        if !text.is_empty() {
+            return vec![PluginResult {
+                plugin_id: self.id().to_string(),
+                title: text.chars().take(60).collect(),
+                subtitle: "clipboard (current)".to_string(),
+                score: 100,
+                action: PluginAction::None,
+            }];
         }
 
         vec![PluginResult {
@@ -566,10 +638,7 @@ impl Plugin for ShellPlugin {
 }
 
 pub fn evaluate_calculator(query: &str) -> Option<String> {
-    if !is_math(query) {
-        return None;
-    }
-    calc(query).map(format_calc_number)
+    calc(query, eval_bc).map(format_calc_number)
 }
 
 struct CalculatorPlugin;
@@ -1574,7 +1643,10 @@ impl Plugin for HelpPlugin {
                 "type snippet, snip, ;sig, or !shrug to copy text snippets",
             ),
             ("Help: dictionary", "type define <word> or dict <word>"),
-            ("Help: notes", "type note or note: <text> to manage notes"),
+            (
+                "Help: notes",
+                "type note to browse notes or note: <text> to copy one",
+            ),
             (
                 "Help: window modes",
                 "tile, float, monocle, stack, center, grid, niri",
@@ -1825,8 +1897,9 @@ impl Plugin for RecentFilesPlugin {
         if !query.trim().to_lowercase().starts_with("recent") {
             return Vec::new();
         }
+        let paths = cached_searchable_files();
         let now = std::time::SystemTime::now();
-        let mut files: Vec<_> = cached_searchable_files()
+        let mut files: Vec<_> = paths
             .iter()
             .filter_map(|path| {
                 let modified = std::fs::metadata(path).ok()?.modified().ok()?;
@@ -2237,8 +2310,8 @@ impl Plugin for NotesPlugin {
             if !note_body.is_empty() {
                 return vec![PluginResult {
                     plugin_id: self.id().to_string(),
-                    title: format!("Save Note: {note_body}"),
-                    subtitle: "copies note and appends to notes log".to_string(),
+                    title: format!("Copy Note: {note_body}"),
+                    subtitle: "copy note to clipboard".to_string(),
                     score: i64::MAX,
                     action: PluginAction::Shell {
                         command: clipboard_copy_command(note_body),
@@ -2508,46 +2581,108 @@ fn is_math(value: &str) -> bool {
 }
 
 fn format_calc_number(value: f64) -> String {
-    if (value - value.round()).abs() < 1e-9 && value.abs() < 1e15 {
-        format!("{}", value.round() as i64)
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let formatted = format!("{value:.6}");
+    let trimmed = formatted.trim_end_matches('0').trim_end_matches('.');
+    if matches!(trimmed, "0" | "-0") {
+        format!("{value:e}")
     } else {
-        let formatted = format!("{value:.6}");
-        formatted
-            .trim_end_matches('0')
-            .trim_end_matches('.')
-            .to_string()
+        trimmed.to_string()
     }
 }
 
-fn calc(expr: &str) -> Option<f64> {
-    if let Some(val) = eval_math_expr(expr) {
-        if val.is_finite() {
-            return Some(val);
-        }
+enum CalcError {
+    Unsupported,
+    Limit,
+}
+
+type CalcResult = Result<f64, CalcError>;
+
+fn calc(expr: &str, fallback: impl FnOnce(&str) -> Option<f64>) -> Option<f64> {
+    // Keep the entire request (including the newline) smaller than a single pipe buffer.
+    if expr.len() > 256 || !is_math(expr) {
+        return None;
     }
-    let mut child = Command::new("bc")
-        .arg("-ql")
+    let expr = expr.trim();
+    match eval_math_expr(expr) {
+        Ok(value) => Some(value),
+        Err(CalcError::Unsupported) => fallback(expr).filter(|value| value.is_finite()),
+        Err(CalcError::Limit) => None,
+    }
+}
+
+fn eval_bc(expr: &str) -> Option<f64> {
+    let mut bc = Command::new("bc");
+    bc.arg("-ql");
+    calculator_output(bc, expr, Duration::from_millis(20))
+}
+
+fn calculator_output(mut command: Command, expr: &str, timeout: Duration) -> Option<f64> {
+    // Even after the child exits, a wrapper's descendants could keep stdout open.
+    let (stdout, writer) = UnixStream::pair().ok()?;
+    stdout.set_nonblocking(true).ok()?;
+    let mut child = command
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(OwnedFd::from(writer)))
+        .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    child.stdin.as_mut()?.write_all(expr.as_bytes()).ok()?;
-    let output = child.wait_with_output().ok()?;
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    drop(command); // Release the parent's copy of the writer before reading to EOF.
+    let started = Instant::now();
+    if child
+        .stdin
+        .take()
+        .is_some_and(|mut stdin| writeln!(stdin, "{expr}").is_ok())
+    {
+        while started.elapsed() < timeout {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    let mut output = String::new();
+                    if stdout.take(1024).read_to_string(&mut output).ok()? == 1024 {
+                        return None;
+                    }
+                    return output.trim().parse().ok();
+                }
+                Ok(Some(_)) => return None,
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+                Err(_) => break,
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    None
 }
 
-fn eval_math_expr(expr: &str) -> Option<f64> {
+fn eval_math_expr(expr: &str) -> CalcResult {
+    fn finite(value: f64) -> CalcResult {
+        value.is_finite().then_some(value).ok_or(CalcError::Limit)
+    }
+
     struct Parser<'a> {
         bytes: &'a [u8],
         pos: usize,
+        depth: usize,
     }
     impl<'a> Parser<'a> {
+        // Parentheses, unary signs and right-associative powers share one stack budget.
+        fn nested(&mut self, parse: fn(&mut Self) -> CalcResult) -> CalcResult {
+            if self.depth >= 32 {
+                return Err(CalcError::Limit);
+            }
+            self.depth += 1;
+            let result = parse(self);
+            self.depth -= 1;
+            result
+        }
         fn skip_ws(&mut self) {
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
                 self.pos += 1;
             }
         }
-        fn parse_expr(&mut self) -> Option<f64> {
+        fn parse_expr(&mut self) -> CalcResult {
             let mut lhs = self.parse_term()?;
             loop {
                 self.skip_ws();
@@ -2566,9 +2701,9 @@ fn eval_math_expr(expr: &str) -> Option<f64> {
                     _ => break,
                 }
             }
-            Some(lhs)
+            finite(lhs)
         }
-        fn parse_term(&mut self) -> Option<f64> {
+        fn parse_term(&mut self) -> CalcResult {
             let mut lhs = self.parse_power()?;
             loop {
                 self.skip_ws();
@@ -2583,66 +2718,66 @@ fn eval_math_expr(expr: &str) -> Option<f64> {
                     b'/' => {
                         self.pos += 1;
                         let rhs = self.parse_power()?;
-                        if rhs.abs() < 1e-15 {
-                            return None;
+                        if rhs == 0.0 {
+                            return Err(CalcError::Unsupported);
                         }
                         lhs /= rhs;
                     }
                     b'%' => {
                         self.pos += 1;
                         let rhs = self.parse_power()?;
-                        if rhs.abs() < 1e-15 {
-                            return None;
+                        if rhs == 0.0 {
+                            return Err(CalcError::Unsupported);
                         }
                         lhs %= rhs;
                     }
                     _ => break,
                 }
             }
-            Some(lhs)
+            finite(lhs)
         }
-        fn parse_power(&mut self) -> Option<f64> {
+        fn parse_power(&mut self) -> CalcResult {
             let base = self.parse_unary()?;
             self.skip_ws();
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' {
                 self.pos += 1;
-                let exp = self.parse_power()?;
-                Some(base.powf(exp))
+                let exp = self.nested(Self::parse_power)?;
+                finite(base.powf(exp))
             } else {
-                Some(base)
+                Ok(base)
             }
         }
-        fn parse_unary(&mut self) -> Option<f64> {
+        fn parse_unary(&mut self) -> CalcResult {
             self.skip_ws();
             if self.pos >= self.bytes.len() {
-                return None;
+                return Err(CalcError::Unsupported);
             }
             match self.bytes[self.pos] {
                 b'+' => {
                     self.pos += 1;
-                    self.parse_unary()
+                    self.nested(Self::parse_unary)
                 }
                 b'-' => {
                     self.pos += 1;
-                    Some(-self.parse_unary()?)
+                    Ok(-self.nested(Self::parse_unary)?)
                 }
                 _ => self.parse_primary(),
             }
         }
-        fn parse_primary(&mut self) -> Option<f64> {
+        fn parse_primary(&mut self) -> CalcResult {
             self.skip_ws();
             if self.pos >= self.bytes.len() {
-                return None;
+                return Err(CalcError::Unsupported);
             }
             if self.bytes[self.pos] == b'(' {
                 self.pos += 1;
-                let val = self.parse_expr()?;
+                let val = self.nested(Self::parse_expr)?;
                 self.skip_ws();
                 if self.pos >= self.bytes.len() || self.bytes[self.pos] != b')' {
-                    return None;
+                    return Err(CalcError::Unsupported);
                 }
                 self.pos += 1;
-                return Some(val);
+                return Ok(val);
             }
             let start = self.pos;
             let mut has_dot = false;
@@ -2658,21 +2793,25 @@ fn eval_math_expr(expr: &str) -> Option<f64> {
                 }
             }
             if self.pos == start {
-                return None;
+                return Err(CalcError::Unsupported);
             }
-            std::str::from_utf8(&self.bytes[start..self.pos])
-                .ok()?
+            let value = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| CalcError::Unsupported)?
                 .parse::<f64>()
-                .ok()
+                .map_err(|_| CalcError::Unsupported)?;
+            finite(value)
         }
     }
     let mut parser = Parser {
         bytes: expr.as_bytes(),
         pos: 0,
+        depth: 0,
     };
     let value = parser.parse_expr()?;
     parser.skip_ws();
-    (parser.pos == parser.bytes.len()).then_some(value)
+    (parser.pos == parser.bytes.len())
+        .then_some(value)
+        .ok_or(CalcError::Unsupported)
 }
 
 #[cfg(feature = "full")]
@@ -2769,6 +2908,32 @@ pub struct BrowserTab {
     pub title: String,
     pub url: String,
     pub state: BrowserTabState,
+    // The two sides of this tab's cursor are separate from the global recent URLs.
+    #[serde(skip)]
+    back: Vec<String>,
+    #[serde(skip)]
+    forward: Vec<String>,
+}
+
+impl BrowserTab {
+    fn new(url: impl Into<String>, state: BrowserTabState) -> Self {
+        let url = url.into();
+        Self {
+            title: domain_from_url(&url).to_string(),
+            url,
+            state,
+            back: Vec::new(),
+            forward: Vec::new(),
+        }
+    }
+
+    fn activate(&mut self) -> PluginAction {
+        self.title = domain_from_url(&self.url).to_string();
+        self.state = BrowserTabState::Active;
+        PluginAction::Shell {
+            command: format!("xdg-open {}", shell_single_quote(&self.url)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2964,10 +3129,6 @@ pub fn parse_browser_command(input: &str) -> Option<BrowserCommand> {
     None
 }
 
-#[allow(
-    dead_code,
-    reason = "The standalone launcher does not render inline browser hints"
-)]
 pub fn browser_hint_for(input: &str) -> Option<String> {
     match parse_browser_command(input)? {
         BrowserCommand::Navigate(url) => Some(format!("↵  open {url}")),
@@ -3011,21 +3172,9 @@ impl BrowserTransportState {
     pub fn new() -> Self {
         Self {
             tabs: vec![
-                BrowserTab {
-                    title: "perplexity.ai".to_string(),
-                    url: "https://www.perplexity.ai".to_string(),
-                    state: BrowserTabState::Active,
-                },
-                BrowserTab {
-                    title: "github.com".to_string(),
-                    url: "https://github.com".to_string(),
-                    state: BrowserTabState::Cached,
-                },
-                BrowserTab {
-                    title: "docs.rs".to_string(),
-                    url: "https://docs.rs".to_string(),
-                    state: BrowserTabState::Frozen,
-                },
+                BrowserTab::new("https://www.perplexity.ai", BrowserTabState::Active),
+                BrowserTab::new("https://github.com", BrowserTabState::Cached),
+                BrowserTab::new("https://docs.rs", BrowserTabState::Frozen),
             ],
             active_tab: 0,
             bookmarks: vec![
@@ -3071,28 +3220,34 @@ impl BrowserTransportState {
     pub fn execute(&mut self, command: BrowserCommand) -> Option<PluginAction> {
         match command {
             BrowserCommand::Navigate(url) => {
-                let title = domain_from_url(&url).to_string();
-                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    tab.title = title;
-                    tab.url = url.clone();
-                    tab.state = BrowserTabState::Active;
-                } else {
-                    self.tabs.push(BrowserTab {
-                        title,
-                        url: url.clone(),
-                        state: BrowserTabState::Active,
-                    });
-                    self.active_tab = self.tabs.len().saturating_sub(1);
-                }
                 self.history.retain(|entry| entry != &url);
                 self.history.insert(0, url.clone());
-                Some(PluginAction::Shell {
-                    command: format!("xdg-open {}", shell_single_quote(&url)),
-                })
+                if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+                    if tab.url != url {
+                        tab.back.push(std::mem::replace(&mut tab.url, url));
+                        tab.forward.clear();
+                    }
+                } else {
+                    self.tabs
+                        .push(BrowserTab::new(url, BrowserTabState::Active));
+                    self.active_tab = self.tabs.len() - 1;
+                }
+                Some(self.tabs[self.active_tab].activate())
             }
             BrowserCommand::Search { engine_name, query } => {
                 let url = browser_search_url(&engine_name, &query);
                 self.execute(BrowserCommand::Navigate(url))
+            }
+            BrowserCommand::Back | BrowserCommand::Forward => {
+                let tab = self.tabs.get_mut(self.active_tab)?;
+                let (from, to) = if matches!(command, BrowserCommand::Back) {
+                    (&mut tab.back, &mut tab.forward)
+                } else {
+                    (&mut tab.forward, &mut tab.back)
+                };
+                let url = from.pop()?;
+                to.push(std::mem::replace(&mut tab.url, url));
+                Some(tab.activate())
             }
             BrowserCommand::NewTab => {
                 for tab in &mut self.tabs {
@@ -3100,12 +3255,8 @@ impl BrowserTransportState {
                         tab.state = BrowserTabState::Cached;
                     }
                 }
-                let url = "https://www.perplexity.ai".to_string();
-                self.tabs.push(BrowserTab {
-                    title: "perplexity.ai".to_string(),
-                    url,
-                    state: BrowserTabState::Active,
-                });
+                self.tabs
+                    .push(BrowserTab::new("about:blank", BrowserTabState::Active));
                 self.active_tab = self.tabs.len().saturating_sub(1);
                 None
             }
@@ -3143,14 +3294,7 @@ impl BrowserTransportState {
                 self.last_find = Some(query);
                 None
             }
-            BrowserCommand::Back => {
-                if let Some(prev) = self.history.get(1).cloned() {
-                    return self.execute(BrowserCommand::Navigate(prev));
-                }
-                None
-            }
-            BrowserCommand::Forward
-            | BrowserCommand::Reload
+            BrowserCommand::Reload
             | BrowserCommand::ListTabs
             | BrowserCommand::SearchBookmarks(_)
             | BrowserCommand::ShowHistory
@@ -3239,7 +3383,6 @@ pub fn help_answer_for(query: &str) -> Option<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "full")]
     use std::fs;
     #[cfg(feature = "full")]
     use std::os::unix::fs::PermissionsExt;
@@ -3402,6 +3545,114 @@ mod tests {
     }
 
     #[test]
+    fn calculator_limits_and_overflow_never_start_the_fallback() {
+        for input in [
+            format!("{}1{}", "(".repeat(48), ")".repeat(48)),
+            format!("{}1", "-".repeat(48)),
+            format!("{}1", "+".repeat(48)),
+            format!("{}1", "1^".repeat(48)),
+            format!("{}1{}", "(-".repeat(20), ")".repeat(20)),
+            format!("{}1", "1+".repeat(4096)),
+            "9^9^9".to_string(),
+            "1 / (9^9^9)".to_string(),
+        ] {
+            assert_eq!(
+                calc(&input, |_| panic!("unsafe expression reached bc")),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn calculator_only_falls_back_for_unsupported_expressions() {
+        assert_eq!(
+            calc("2 ^ 3 ^ 2", |_| panic!("unexpected fallback")),
+            Some(512.0)
+        );
+        // bc accepts block comments, the native parser does not.
+        assert_eq!(calc("1/**/+2", |_| Some(3.0)), Some(3.0));
+        assert_eq!(calc("1/**/+2", |_| Some(f64::INFINITY)), None);
+    }
+
+    #[test]
+    fn calculator_external_output_requires_a_result_before_the_deadline() {
+        assert_eq!(
+            calculator_output(Command::new("cat"), "42", Duration::from_secs(2)),
+            Some(42.0)
+        );
+        assert_eq!(
+            calculator_output(Command::new("cat"), "42", Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn calculator_displays_and_copies_tiny_nonzero_values() {
+        for (expr, expected) in [("1 / 10000000", 1e-7), ("-1 / 1000000000000", -1e-12)] {
+            let value = evaluate_calculator(expr).unwrap();
+            assert_eq!(value.parse::<f64>().unwrap(), expected);
+            let rows = CalculatorPlugin.query(expr, &SkimMatcherV2::default());
+            assert_eq!(rows[0].title, format!("= {value}"));
+            assert_eq!(
+                rows[0].action,
+                PluginAction::Shell {
+                    command: clipboard_copy_command(&value)
+                }
+            );
+        }
+        assert_eq!(evaluate_calculator("1 / 3").as_deref(), Some("0.333333"));
+        assert_eq!(evaluate_calculator("-0").as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn clipboard_commands_strip_only_the_routing_word() {
+        for command in ["clipboard", "clip", "paste", "cb", "CLIPBOARD"] {
+            assert_eq!(clipboard_search(command), Some(""));
+            assert_eq!(
+                clipboard_search(&format!(" {command}  Invoice 42 ")),
+                Some("Invoice 42")
+            );
+        }
+        assert_eq!(clipboard_search("invoice"), None);
+        assert_eq!(clipboard_search("clipping"), None);
+    }
+
+    #[test]
+    fn clipboard_matches_before_limiting_rows_or_shortening_titles() {
+        let matcher = SkimMatcherV2::default();
+        let history = format!(
+            "{}42\t{} invoice\n",
+            "1\tunrelated\n".repeat(12),
+            "x".repeat(65)
+        );
+        let term = clipboard_search("clipboard invoice").unwrap();
+        let results = ClipboardPlugin.history_results(&history, term, &matcher);
+        assert_eq!(results.len(), 1);
+        assert!(
+            matches!(&results[0].action, PluginAction::Shell { command } if command.contains("cliphist decode '42'"))
+        );
+        assert_eq!(
+            ClipboardPlugin
+                .history_results(&history, "", &matcher)
+                .len(),
+            6
+        );
+    }
+
+    #[test]
+    fn current_clipboard_fallback_honors_the_search() {
+        let matcher = SkimMatcherV2::default();
+        let term = clipboard_search("cb invoice").unwrap();
+        for text in ["", "shopping list"] {
+            assert!(ClipboardPlugin
+                .current_results(text, term, &matcher)
+                .is_empty());
+        }
+        let results = ClipboardPlugin.current_results("invoice 42\n", term, &matcher);
+        assert_eq!(results[0].title, "invoice 42");
+    }
+
+    #[test]
     fn quicklinks_snippets_dictionary_and_notes_plugins_respond() {
         let matcher = SkimMatcherV2::default();
         let ql = QuicklinksPlugin.query("ql github", &matcher);
@@ -3415,9 +3666,18 @@ mod tests {
         assert!(!dict.is_empty());
         assert!(dict[0].subtitle.contains("reddish glow"));
 
-        let notes = NotesPlugin.query("note: buy milk", &matcher);
-        assert_eq!(notes.len(), 1);
-        assert!(notes[0].title.contains("buy milk"));
+        for query in ["note: buy milk", "note add buy milk"] {
+            let notes = NotesPlugin.query(query, &matcher);
+            assert_eq!(notes.len(), 1);
+            assert_eq!(notes[0].title, "Copy Note: buy milk");
+            assert_eq!(notes[0].subtitle, "copy note to clipboard");
+            assert_eq!(
+                notes[0].action,
+                PluginAction::Shell {
+                    command: clipboard_copy_command("buy milk")
+                }
+            );
+        }
     }
 
     #[test]
@@ -3661,11 +3921,33 @@ mod tests {
         assert!(results.iter().any(|result| result.plugin_id == "weather"));
     }
 
-    #[cfg(feature = "full")]
     fn test_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("alpenglowed-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn recent_file_discovery_refreshes_after_expiry_not_on_every_query() {
+        let dir = test_dir("recent_files");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("new.txt");
+        let start = Instant::now();
+        let mut cache = None;
+        let mut files_at = |seconds| {
+            searchable_files_at(
+                &mut cache,
+                start + Duration::from_secs(seconds),
+                [dir.clone()],
+            )
+        };
+        assert!(files_at(0).is_empty());
+        fs::write(&file, "new").unwrap();
+        assert!(files_at(1).is_empty());
+        assert_eq!(files_at(6).as_ref(), &[file.display().to_string()]);
+        fs::remove_file(&file).unwrap();
+        assert!(files_at(12).is_empty());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3712,6 +3994,7 @@ mod tests {
         transport.execute(BrowserCommand::NewTab);
         assert_eq!(transport.tabs.len(), 4);
         assert_eq!(transport.active_tab, 3);
+        assert_eq!(transport.active_url(), "about:blank");
 
         transport.execute(BrowserCommand::Navigate(
             "https://smithay.github.io".to_string(),
@@ -3726,6 +4009,56 @@ mod tests {
         transport.execute(BrowserCommand::SwitchTab(1));
         assert_eq!(transport.active_tab, 1);
         assert_eq!(transport.tabs[1].state, BrowserTabState::Active);
+    }
+
+    #[test]
+    fn browser_back_and_forward_traverse_without_recording_visits() {
+        use BrowserCommand::{Back, Forward, Navigate};
+        let mut browser = BrowserTransportState::new();
+        assert_eq!(browser.execute(Back), None);
+        for host in ["a.example", "b.example", "c.example"] {
+            browser.execute(Navigate(format!("https://{host}")));
+        }
+        let visits = browser.history.clone();
+        for (command, host) in [
+            (Back, "b.example"),
+            (Back, "a.example"),
+            (Forward, "b.example"),
+            (Forward, "c.example"),
+        ] {
+            let url = format!("https://{host}");
+            assert_eq!(
+                browser.execute(command),
+                Some(PluginAction::Shell {
+                    command: format!("xdg-open '{url}'")
+                })
+            );
+            assert_eq!(browser.active_url(), url);
+            assert_eq!(browser.tabs[browser.active_tab].title, host);
+            assert_eq!(browser.history, visits);
+        }
+        assert_eq!(browser.execute(Forward), None);
+    }
+
+    #[test]
+    fn browser_new_navigation_discards_only_this_tabs_forward_path() {
+        use BrowserCommand::{Back, Forward, Navigate, NewTab, SwitchTab};
+        let mut browser = BrowserTransportState::new();
+        browser.execute(Navigate("https://first.example".into()));
+        browser.execute(Back);
+        browser.execute(NewTab);
+        let second_tab = browser.active_tab;
+        assert_eq!(browser.execute(Back), None);
+        assert_eq!(browser.execute(Forward), None);
+        browser.execute(Navigate("https://second.example".into()));
+        browser.execute(Back);
+        browser.execute(SwitchTab(0));
+        browser.execute(Navigate("https://branch.example".into()));
+        assert_eq!(browser.execute(Forward), None);
+        assert_eq!(browser.active_url(), "https://branch.example");
+        browser.execute(SwitchTab(second_tab));
+        browser.execute(Forward);
+        assert_eq!(browser.active_url(), "https://second.example");
     }
 
     #[test]
