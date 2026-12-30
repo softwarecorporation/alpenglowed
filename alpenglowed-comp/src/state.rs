@@ -15,7 +15,7 @@ use std::{
 
 use smithay::{
     backend::renderer::utils::with_renderer_surface_state,
-    desktop::{layer_map_for_output, PopupManager, Space, Window, WindowSurfaceType},
+    desktop::{layer_map_for_output, LayerSurface, PopupManager, Space, Window, WindowSurfaceType},
     input::{Seat, SeatState},
     output::Output,
     reexports::{
@@ -564,13 +564,13 @@ pub(crate) fn surface_mapped(surface: &WlSurface) -> bool {
 }
 
 #[derive(Default)]
-pub(crate) struct ToplevelMapping {
+pub(crate) struct SurfaceMapping {
     // None until the first buffer: initial configures need a slot, but a
-    // previously mapped window must give its slot up until it maps again.
+    // previously mapped surface must give its slot up until it maps again.
     mapped: Cell<Option<bool>>,
 }
 
-impl ToplevelMapping {
+impl SurfaceMapping {
     pub(crate) fn for_window(window: &Window) -> &Self {
         window.user_data().get_or_insert(Self::default)
     }
@@ -583,9 +583,24 @@ impl ToplevelMapping {
         true
     }
 
-    fn participates(&self) -> bool {
+    pub(crate) fn participates(&self) -> bool {
         self.mapped.get() != Some(false)
     }
+}
+
+fn layout_focus(
+    selected: usize,
+    slots: impl Iterator<Item = usize>,
+    top_mapped: impl FnOnce() -> Option<usize>,
+) -> usize {
+    let mut last_slot = 0;
+    for id in slots {
+        if id == selected {
+            return selected;
+        }
+        last_slot = id;
+    }
+    top_mapped().unwrap_or(last_slot)
 }
 
 fn mapped_window(window: &Window) -> Option<&WlSurface> {
@@ -658,6 +673,8 @@ pub struct Alpenglowed {
 
     pub space: Space<Window>,
     pub popups: PopupManager,
+    // Layer roles outlive their membership in Smithay's per-output layer map.
+    pub(crate) layers: Vec<(Output, LayerSurface)>,
 
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
@@ -718,6 +735,7 @@ impl Alpenglowed {
             socket_name,
             space: Space::default(),
             popups: PopupManager::default(),
+            layers: Vec::new(),
             compositor_state,
             xdg_shell_state,
             layer_shell_state,
@@ -845,7 +863,7 @@ impl Alpenglowed {
     fn layout_windows(&self) -> impl Iterator<Item = &(usize, Window)> {
         self.windows
             .iter()
-            .filter(|(_, win)| ToplevelMapping::for_window(win).participates())
+            .filter(|(_, win)| SurfaceMapping::for_window(win).participates())
     }
 
     fn active_window_ids(&self) -> Vec<usize> {
@@ -868,11 +886,22 @@ impl Alpenglowed {
         // Unmapped roles keep their column membership and floating geometry.
         let live: Vec<_> = self.windows.iter().map(|(id, _)| *id).collect();
         self.layout.sync_windows(&live);
-        if let Some(id) = request {
-            self.focused_index = id;
-        }
-        if !live.contains(&self.focused_index) {
-            self.focused_index = live.last().copied().unwrap_or(0);
+        // Placing tiles changes the stack, so recover the top mapped window first.
+        let selected = request.unwrap_or(self.focused_index);
+        let slots = self.layout_windows().map(|(id, _)| *id);
+        self.focused_index = layout_focus(selected, slots, || {
+            let top = self
+                .space
+                .elements()
+                .rev()
+                .find(|w| mapped_window(w).is_some())?;
+            self.windows
+                .iter()
+                .find(|(_, w)| w == top)
+                .map(|(id, _)| *id)
+        });
+        if self.focused_index != selected {
+            self.layout.reveal_focus();
         }
 
         let active = self.active_window_ids();
@@ -917,7 +946,7 @@ impl Alpenglowed {
 
         // Mapping changes stacking order, independently of who owns the keyboard.
         if let Some((_, win)) = self.windows.iter().find(|(id, win)| {
-            *id == self.focused_index && ToplevelMapping::for_window(win).participates()
+            *id == self.focused_index && SurfaceMapping::for_window(win).participates()
         }) {
             self.space.raise_element(win, true);
         }
@@ -1192,7 +1221,7 @@ mod tests {
 
     #[test]
     fn toplevel_keeps_its_initial_slot_but_releases_it_between_mappings() {
-        let tile = ToplevelMapping::default();
+        let tile = SurfaceMapping::default();
         let mut layout = CompLayout::new(CompWindowMode::Tiling);
         let area = (0, 0, 1200, 900);
         layout.sync_windows(&[10, 42]);
@@ -1221,6 +1250,37 @@ mod tests {
         assert_eq!(tiles(), single);
         assert!(tile.commit(true));
         assert_eq!(tiles(), initial);
+    }
+
+    #[test]
+    fn strip_reveals_the_mapped_replacement_when_the_selected_window_detaches() {
+        let mut layout = CompLayout::new(CompWindowMode::NiriStrip);
+        let area = (0, 0, 1200, 800);
+        let live = [1, 2, 3, 4, 5];
+        layout.sync_windows(&live);
+        let second = SurfaceMapping::default();
+        let slots = || {
+            live.into_iter()
+                .filter(|id| *id != 2 || second.participates())
+        };
+        assert_eq!(layout_focus(2, slots(), || Some(5)), 2);
+
+        second.commit(true);
+        layout.rectangles(area, &live, 5);
+        layout.rectangles(area, &live, 2);
+        second.commit(false);
+        let active: Vec<_> = slots().collect();
+        let focus = layout_focus(2, active.iter().copied(), || Some(5));
+        let rects = layout.rectangles(area, &active, focus);
+        assert_eq!(focus, 5);
+        assert_eq!(rects.last(), Some(&(5, (600, 8, 592, 784))));
+    }
+
+    #[test]
+    fn replacement_prefers_the_stack_to_a_newer_bufferless_slot() {
+        assert_eq!(layout_focus(2, [1, 3, 4].into_iter(), || Some(1)), 1);
+        assert_eq!(layout_focus(2, [3, 4].into_iter(), || None), 4);
+        assert_eq!(layout_focus(2, std::iter::empty(), || None), 0);
     }
 
     #[test]

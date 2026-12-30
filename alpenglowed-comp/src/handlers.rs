@@ -41,9 +41,50 @@ use smithay::{
     },
 };
 
-use crate::state::{surface_mapped, Alpenglowed, ClientState, ToplevelMapping};
+use crate::state::{surface_mapped, Alpenglowed, ClientState, SurfaceMapping};
 
 impl Alpenglowed {
+    fn commit_layer(&self, surface: &WlSurface, mapped: bool) -> Option<bool> {
+        let (output, layer) = self
+            .layers
+            .iter()
+            .find(|(_, l)| l.wl_surface() == surface)?;
+        let role = layer.layer_surface();
+        let mapping = layer.user_data().get_or_insert(SurfaceMapping::default);
+        let was_in_map = mapping.participates();
+        let mut map = layer_map_for_output(output);
+        let previous = map.non_exclusive_zone();
+
+        if !was_in_map {
+            // A remapping client first commits without a buffer and waits for a
+            // configure. Use the current output geometry, but don't keep its zone yet.
+            if !mapped && !role.has_pending_changes() {
+                return Some(false);
+            }
+            if let Err(err) = map.map_layer(layer) {
+                tracing::warn!("could not remap layer: {err}");
+                return Some(false);
+            }
+        }
+
+        let detached = mapping.commit(mapped) && !mapped;
+        if detached {
+            // Smithay resets the initial configure flag on role destruction only.
+            smithay::wayland::compositor::with_states(surface, |states| {
+                if let Some(data) = states.data_map.get::<LayerSurfaceData>() {
+                    data.lock().unwrap().initial_configure_sent = false;
+                }
+            });
+        } else if was_in_map {
+            map.arrange();
+        }
+        let configured = !detached && role.send_pending_configure().is_some();
+        if !mapping.participates() {
+            map.unmap_layer(layer);
+        }
+        Some(configured || previous != map.non_exclusive_zone())
+    }
+
     fn repair_keyboard_focus(&mut self) {
         if self
             .seat
@@ -81,7 +122,7 @@ impl CompositorHandler for Alpenglowed {
             {
                 window.on_commit();
                 // Child commits update the bounding box, not the toplevel's mapping.
-                if surface == &root && ToplevelMapping::for_window(window).commit(mapped) {
+                if surface == &root && SurfaceMapping::for_window(window).commit(mapped) {
                     // A new toplevel is selected before it commits its first buffer.
                     let focus = (mapped && *id == self.focused_index).then_some(*id);
                     self.relayout_with_focus(focus);
@@ -90,29 +131,13 @@ impl CompositorHandler for Alpenglowed {
         }
 
         // Arrange any layer surface on commit and send initial configure if needed.
-        let layer_commit = self.space.outputs().find_map(|output| {
-            let mut map = layer_map_for_output(output);
-            let layer = map.layers().find(|l| l.wl_surface() == surface).cloned()?;
-            let previous = map.non_exclusive_zone();
-            map.arrange();
-            Some((layer, map.non_exclusive_zone() != previous))
-        });
-        if let Some((layer, workarea_changed)) = layer_commit {
-            let initial_sent = smithay::wayland::compositor::with_states(surface, |states| {
-                states
-                    .data_map
-                    .get::<LayerSurfaceData>()
-                    .map(|d| d.lock().unwrap().initial_configure_sent)
-                    .unwrap_or(true)
-            });
-            if !initial_sent {
-                layer.layer_surface().send_configure();
-            }
-            if !initial_sent || workarea_changed {
+        if let Some(needs_layout) = self.commit_layer(surface, mapped) {
+            if needs_layout {
                 self.relayout();
             } else {
                 // Mapping, unmapping and interactivity changes need not resize the workarea.
                 self.sync_keyboard_focus(false);
+                self.refresh_pointer_focus();
             }
         } else if !mapped {
             // A popup or desynchronized child can unmap without a layer commit.
@@ -184,25 +209,24 @@ impl WlrLayerShellHandler for Alpenglowed {
             .and_then(Output::from_resource)
             .or_else(|| self.space.outputs().next().cloned());
         if let Some(output) = output {
-            let mut map = layer_map_for_output(&output);
             let desktop_layer = DesktopLayerSurface::new(surface, namespace);
-            let _ = map.map_layer(&desktop_layer);
-            map.arrange();
+            let result = layer_map_for_output(&output).map_layer(&desktop_layer);
+            match result {
+                Ok(()) => self.layers.push((output, desktop_layer)),
+                Err(err) => tracing::warn!("could not map layer: {err}"),
+            }
         }
         self.relayout();
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
-        for output in self.space.outputs() {
-            let mut map = layer_map_for_output(output);
-            let found = map
-                .layers()
-                .find(|l| l.layer_surface() == &surface)
-                .cloned();
-            if let Some(layer) = found {
-                map.unmap_layer(&layer);
-                break;
-            }
+        if let Some(index) = self
+            .layers
+            .iter()
+            .position(|(_, layer)| layer.layer_surface() == &surface)
+        {
+            let (output, layer) = self.layers.swap_remove(index);
+            layer_map_for_output(&output).unmap_layer(&layer);
         }
         self.relayout();
     }
