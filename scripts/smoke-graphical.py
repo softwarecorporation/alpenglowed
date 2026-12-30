@@ -143,7 +143,15 @@ def smoke(phase, runtime, cleanup):
         def capture(step, index, *expected):
             def observe():
                 status = gpui_status(frame(step), log.read_bytes(), index, app_ids)
-                if status == "painted" and expected:
+                if status != "painted":
+                    return status
+                # Keyboard focus can reach Settings before its first frame replaces the launcher.
+                if app_ids[index] == b"alpenglowed-settings":
+                    words = screen_words(step)
+                    controls = {"split", "focus", "float", "move", "toggle", "cycle", "flip"}
+                    if not words & {"windows", "system", "interface", "session"} or len(words & controls) < 2:
+                        return f"unreadable Settings navigation or controls: {sorted(words)}"
+                elif expected:
                     missing = set(expected) - screen_words(step)
                     if missing:
                         return f"missing text: {sorted(missing)}"
@@ -285,10 +293,6 @@ if __name__ == "__main__":
                 raise
 
     # Defer static checks until both software renderers have stopped.
-    settings = screen_words("desktop-settings")
-    controls = {"split", "focus", "float", "move", "toggle", "cycle", "flip"}
-    if not settings & {"windows", "system", "interface", "session"} or len(settings & controls) < 2:
-        raise RuntimeError(f"unreadable Settings navigation or controls: {sorted(settings)}")
     desktop = screen_words("desktop")
     if len(desktop & {"workspace", "scratch", "shell", "inspector"}) < 3:
         raise RuntimeError(f"unreadable desktop pane titles: {sorted(desktop)}")

@@ -2591,6 +2591,7 @@ fn format_calc_number(value: f64) -> String {
 
 enum CalcError {
     Unsupported,
+    PrecisionLoss,
     Limit,
 }
 
@@ -2602,10 +2603,12 @@ fn calc(expr: &str, fallback: impl FnOnce(&str) -> Option<f64>) -> Option<String
     let expr = expr.trim();
     match eval_math_expr(expr) {
         Ok(value) => Some(value),
-        Err(CalcError::Unsupported) => fallback(expr)
+        Err(CalcError::Limit) => None,
+        // An incomplete parse cannot establish that every exponent is integral.
+        Err(CalcError::Unsupported) if expr.contains('^') => None,
+        Err(CalcError::Unsupported | CalcError::PrecisionLoss) => fallback(expr)
             .filter(|value| value.is_finite())
             .map(format_calc_number),
-        Err(CalcError::Limit) => None,
     }
 }
 
@@ -2679,6 +2682,13 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             }
         }
 
+        fn integer(self) -> Option<i128> {
+            match self {
+                Self::Fraction(n, d) if n.checked_rem(d) == Some(0) => n.checked_div(d),
+                _ => None,
+            }
+        }
+
         fn formatted(self) -> String {
             // Don't round a large total back through f64 if it fits the six-place display.
             if let Self::Fraction(n, d) = self {
@@ -2724,9 +2734,14 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                 }
                 b'*' => (a.checked_mul(c)?, b.checked_mul(d)?),
                 b'/' if c != 0 => (a.checked_mul(d)?, b.checked_mul(c)?),
-                b'^' if d == 1 => {
-                    let exponent = u32::try_from(c).ok()?;
-                    (a.checked_pow(exponent)?, b.checked_pow(exponent)?)
+                b'^' => {
+                    let exponent = rhs.integer()?;
+                    let power = u32::try_from(exponent.unsigned_abs()).ok()?;
+                    let (n, d) = if exponent < 0 { (b, a) } else { (a, b) };
+                    if d == 0 {
+                        return None;
+                    }
+                    (n.checked_pow(power)?, d.checked_pow(power)?)
                 }
                 _ => return None,
             };
@@ -2754,7 +2769,8 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
         bytes: &'a [u8],
         pos: usize,
         depth: usize,
-        needs_bc: bool,
+        inexact_sum: bool,
+        requires_native_power: bool,
     }
     impl<'a> Parser<'a> {
         // Parentheses, unary signs and right-associative powers share one stack budget.
@@ -2784,7 +2800,7 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
                         self.pos += 1;
                         lhs = lhs.binary(op, self.parse_term()?)?;
                         // Finish checking nesting and overflow before allowing the fallback.
-                        self.needs_bc |= matches!(lhs, Number::Float(_));
+                        self.inexact_sum |= matches!(lhs, Number::Float(_));
                     }
                     _ => break,
                 }
@@ -2814,6 +2830,8 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
             if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' {
                 self.pos += 1;
                 let exp = self.nested(Self::parse_power)?;
+                // bc can truncate fractional exponents anywhere in the expression.
+                self.requires_native_power |= exp.integer().is_none();
                 base.binary(b'^', exp)
             } else {
                 Ok(base)
@@ -2879,13 +2897,18 @@ fn eval_math_expr(expr: &str) -> Result<String, CalcError> {
         bytes: expr.as_bytes(),
         pos: 0,
         depth: 0,
-        needs_bc: false,
+        inexact_sum: false,
+        requires_native_power: false,
     };
     let value = parser.parse_expr()?;
     parser.skip_ws();
-    (parser.pos == parser.bytes.len() && !parser.needs_bc)
-        .then(|| value.formatted())
-        .ok_or(CalcError::Unsupported)
+    if parser.pos != parser.bytes.len() {
+        return Err(CalcError::Unsupported);
+    }
+    if parser.inexact_sum && !parser.requires_native_power {
+        return Err(CalcError::PrecisionLoss);
+    }
+    Ok(value.formatted())
 }
 
 #[cfg(feature = "full")]
@@ -3610,6 +3633,35 @@ mod tests {
     }
 
     #[test]
+    fn calculator_keeps_fractional_and_negative_power_sums_native() {
+        let matcher = SkimMatcherV2::default();
+        for (expr, expected) in [
+            ("2^0.5+1", "2.414214"),
+            ("4^0.5+1", "3"),
+            ("1-9^(1/2)", "-2"),
+            ("4^-0.5+1", "1.5"),
+            ("2^-1+1", "1.5"),
+            ("2^(-2/2)-0.5", "0"),
+        ] {
+            let value = calc(expr, |_| panic!("{expr} reached bc")).unwrap();
+            assert_eq!(value, expected, "{expr}");
+            let rows = CalculatorPlugin.query(expr, &matcher);
+            assert_eq!(rows[0].title, format!("= {expected}"), "{expr}");
+            assert_eq!(rows[0].action, PluginAction::Copy { text: value }, "{expr}");
+        }
+    }
+
+    #[test]
+    fn calculator_never_passes_fractional_powers_to_bc() {
+        let mixed = format!("({}+1)*0+2^0.5", i128::MAX);
+        let value = calc(&mixed, |_| panic!("fractional power reached bc"));
+        assert_eq!(value.as_deref(), Some("1.414214"));
+        for expr in ["2^0.5+", "1/**/+2^0.5"] {
+            assert_eq!(calc(expr, |_| panic!("{expr} reached bc")), None);
+        }
+    }
+
+    #[test]
     fn calculator_preserves_cancellation_in_the_display_and_copy_action() {
         let matcher = SkimMatcherV2::default();
         for (expr, expected) in [
@@ -3646,6 +3698,17 @@ mod tests {
         });
         assert_eq!(result.as_deref(), Some("1"));
         assert_eq!(calc(&expr, |_| None), None);
+
+        let oversized = format!("{large}0+1");
+        for input in [oversized.as_str(), "2^-128+1"] {
+            let mut forwarded = None;
+            let result = calc(input, |expr| {
+                forwarded = Some(expr.to_owned());
+                None
+            });
+            assert_eq!(forwarded.as_deref(), Some(input));
+            assert_eq!(result, None);
+        }
     }
 
     #[test]
@@ -3659,6 +3722,7 @@ mod tests {
             format!("{}1", "1+".repeat(4096)),
             "9^9^9".to_string(),
             "1 / (9^9^9)".to_string(),
+            "0^-1+1".to_string(),
             format!("{} + 1 + 9^9^9", i128::MAX),
         ] {
             assert_eq!(

@@ -103,9 +103,11 @@ __ag_next() {
         # the wrapper so a stray } cannot close our own group. -v tells us
         # whether the parser reached the next line before rejecting input.
         until command printf '{ :\n%s\n}\n' "$__ag_source" | command -p sh -n 2>/dev/null; do
-            __ag_check=$(command printf '%s\n# %s\n' "$__ag_source" "$__ag_token" | command -p sh -nv 2>&1)
+            # Bash can read the marker inside an unfinished $(...) without
+            # echoing it. Only the syntax probe needs a predictable locale.
+            __ag_check=$(command printf '%s\n# %s\n' "$__ag_source" "$__ag_token" | LC_ALL=C command -p sh -nv 2>&1)
             case "$__ag_check" in
-                *"$__ag_token"*)
+                *"$__ag_token"*|*": unexpected EOF while looking for matching "*)
                     if ! __ag_more=$(__ag_document); then
                         IFS= read -r __ag_more <&7 || exit 2
                     fi
@@ -1722,13 +1724,19 @@ mod tests {
             "echo 'two",
             "lines'",
             "fi",
+            "echo $(",
+            "printf hi",
+            ")",
             "echo next",
         ] {
             console.write(line);
         }
-        let blocks = wait_for(&console, |blocks| blocks.len() == 3);
-        assert_eq!(blocks[2].exit_code, Some(2));
-        assert_eq!(blocks[1].output, ["two", "lines"]);
+        let blocks = wait_for(&console, |blocks| blocks.len() == 4);
+        assert_eq!(blocks[3].exit_code, Some(2));
+        assert_eq!(blocks[2].output, ["two", "lines"]);
+        assert_eq!(blocks[1].command, "echo $(");
+        assert_eq!(blocks[1].exit_code, Some(0));
+        assert_eq!(blocks[1].output, ["hi"]);
         assert_eq!(blocks[0].output, ["next"]);
     }
 

@@ -155,16 +155,27 @@ pub fn slugify_domain(url: &str) -> String {
     }
 }
 
+const WEBAPP_PREFIX: &str = "alpenglow-webapp-";
+const WEBAPP_SUFFIX: &str = ".desktop";
+
 fn webapp_slug(parsed: &url::Url) -> String {
+    const MAX_SLUG_BYTES: usize = 255 - WEBAPP_PREFIX.len() - WEBAPP_SUFFIX.len();
+
     // Keep the existing dash for DNS label boundaries, escaping literal dashes
     // and the escape marker itself. Include the canonical port, not credentials.
     let host = &parsed[url::Position::BeforeHost..url::Position::AfterPort];
-    let mut slug = String::with_capacity(host.len());
+    let mut slug = String::with_capacity(host.len().min(MAX_SLUG_BYTES));
     for byte in host.bytes() {
         match byte {
             b'a'..=b'z' | b'0'..=b'9' => slug.push(char::from(byte)),
             b'.' => slug.push('-'),
             _ => slug.push_str(&format!("_{byte:02x}")),
+        }
+        if slug.len() > MAX_SLUG_BYTES {
+            // `_s` cannot start a hex escape. Hash the entire host and port,
+            // including the part beyond the filesystem's filename limit.
+            let digest = crepuscularity_core::Fingerprint::new(host, None, "render").content_hash;
+            return format!("_sha256_{digest}");
         }
     }
     slug
@@ -177,7 +188,7 @@ pub fn webapp_desktop_path(url: &str) -> PathBuf {
         .unwrap_or_else(std::env::temp_dir);
     let slug = slugify_domain(url);
     base.join("applications")
-        .join(format!("alpenglow-webapp-{slug}.desktop"))
+        .join(format!("{WEBAPP_PREFIX}{slug}{WEBAPP_SUFFIX}"))
 }
 
 /// Installs the given URL as a native Freedesktop `.desktop` web application in `~/.local/share/applications/`.
@@ -234,7 +245,7 @@ fn write_web_app(path: &Path, title: &str, url: &str) -> io::Result<()> {
          Icon=web-browser-symbolic\n\
          Terminal=false\n\
          Categories=Network;WebBrowser;\n\
-         StartupWMClass=alpenglow-webapp-{slug}\n"
+         StartupWMClass={WEBAPP_PREFIX}{slug}\n"
     );
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -2618,6 +2629,12 @@ mod tests {
 
     #[test]
     fn web_app_launchers_keep_distinct_hosts_and_ports_separate() {
+        // With two 63-byte labels, the hosts first differ beyond the escaped slug limit.
+        let label = "a-".repeat(31);
+        let long = format!("https://{label}a.{label}a.example");
+        let similar = format!("https://{label}a.{label}b.example");
+        let with_port = format!("{long}:8443");
+        let other_port = format!("{long}:8444");
         let mut paths = std::collections::HashSet::new();
         for url in [
             "https://foo-bar.example",
@@ -2625,13 +2642,29 @@ mod tests {
             "https://foo_2dbar.example",
             "https://www.foo.bar.example",
             "https://foo.bar.example:8443",
+            &long,
+            &similar,
+            &with_port,
+            &other_port,
         ] {
             let path = webapp_desktop_path(url);
+            assert!(path.file_name().unwrap().len() <= 255, "{url}");
+            assert_eq!(webapp_desktop_path(&format!("{url}/page?q=1#part")), path);
             let id = path.file_stem().unwrap().to_str().unwrap();
             let entry = test_web_app("Example", url).unwrap();
             assert!(entry.contains(&format!("\nStartupWMClass={id}\n")), "{url}");
             assert!(paths.insert(path), "duplicate launcher for {url}");
         }
+    }
+
+    #[test]
+    fn web_app_preserves_an_encoded_name_that_exactly_fits() {
+        let label = "a".repeat(63);
+        let tail = "b".repeat(34);
+        let url = format!("https://{label}.{label}.{label}.b-{tail}");
+        let expected = format!("alpenglow-webapp-{label}-{label}-{label}-b_2d{tail}.desktop");
+        assert_eq!(expected.len(), 255);
+        assert!(webapp_desktop_path(&url).ends_with(expected));
     }
 
     #[test]
