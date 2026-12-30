@@ -1521,20 +1521,26 @@ impl LayoutState {
         }
     }
 
+    fn window_view(&self, window: &WindowNode) -> LayoutWindowView {
+        // Fit the visible pane without losing its placement on a larger display.
+        let width = window.width.min(self.workarea_width);
+        let height = window.height.min(self.workarea_height);
+        LayoutWindowView {
+            id: window.id,
+            title: window.title.clone(),
+            detail: window.detail.clone(),
+            floating: window.floating,
+            focused: window.id == self.focused,
+            x: window.x.clamp(0., self.workarea_width - width),
+            y: window.y.clamp(0., self.workarea_height - height),
+            width,
+            height,
+        }
+    }
+
     fn collect_views(&self, node: &Node, windows: &mut Vec<LayoutWindowView>) {
-        let _ = self;
         match node {
-            Node::Window(window) => windows.push(LayoutWindowView {
-                id: window.id,
-                title: window.title.clone(),
-                detail: window.detail.clone(),
-                floating: window.floating,
-                focused: window.id == self.focused,
-                x: window.x,
-                y: window.y,
-                width: window.width,
-                height: window.height,
-            }),
+            Node::Window(window) => windows.push(self.window_view(window)),
             Node::Container(container) => {
                 for child in &container.children {
                     self.collect_views(&child.node, windows);
@@ -1549,17 +1555,7 @@ impl LayoutState {
 
     fn view_node(&self, node: &Node) -> LayoutView {
         match node {
-            Node::Window(window) => LayoutView::Window(LayoutWindowView {
-                id: window.id,
-                title: window.title.clone(),
-                detail: window.detail.clone(),
-                floating: window.floating,
-                focused: window.id == self.focused,
-                x: window.x,
-                y: window.y,
-                width: window.width,
-                height: window.height,
-            }),
+            Node::Window(window) => LayoutView::Window(self.window_view(window)),
             Node::Container(container) => LayoutView::Container(LayoutContainerView {
                 axis: container.axis.clone(),
                 children: container
@@ -2118,6 +2114,24 @@ mod tests {
         assert_eq!(layout.summary(), "3 tiled 1 floating");
         assert_eq!(layout.focused_title(), "Workspace");
         assert_eq!(layout.view().floating_windows().len(), 1);
+    }
+
+    #[test]
+    fn floating_pane_should_fit_a_smaller_display_then_recover_its_placement() {
+        let mut layout = LayoutState::demo();
+        layout.focus_window(4);
+        let original = layout.focused_window().unwrap();
+        for (width, height) in [(1232., 752.), (320., 240.)] {
+            layout.set_workarea(width, height);
+            let inspector = layout.focused_window().unwrap();
+            assert_eq!(inspector.x + inspector.width, width);
+            assert!(inspector.y + inspector.height <= height);
+            assert_eq!(inspector.width, original.width.min(width));
+            assert_eq!(inspector.height, original.height.min(height));
+            assert_eq!(layout.view().floating_windows(), [inspector]);
+        }
+        layout.set_workarea(1440., 900.);
+        assert_eq!(layout.focused_window(), Some(original));
     }
 
     #[test]
