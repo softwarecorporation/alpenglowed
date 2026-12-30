@@ -316,10 +316,12 @@ pub fn compute_niri_strip_rects(
     gap: i32,
 ) -> (Vec<CompWindowRect>, i32) {
     let (wx, wy, ww, wh) = workarea;
-    let inner_x = wx + gap;
+    let gap = gap.max(0);
+    let inset_x = gap.min((ww - 1).max(0) / 2);
     let inset_y = gap.min((wh - 1).max(0) / 2);
+    let inner_x = wx + inset_x;
     let inner_y = wy + inset_y;
-    let inner_w = (ww - gap * 2).max(120);
+    let inner_w = (ww - inset_x * 2).max(1);
     let inner_h = (wh - inset_y * 2).max(1);
 
     let mut cursor_x = 0i32;
@@ -327,7 +329,7 @@ pub fn compute_niri_strip_rects(
     let mut col_spans = Vec::with_capacity(columns.len());
     for (idx, col) in columns.iter().enumerate() {
         let col_w = ((inner_w as f64) * col.width.fraction()).round() as i32;
-        let col_w = col_w.max(100);
+        let col_w = col_w.max(100).min(inner_w);
         if reveal.is_some_and(|id| col.window_indices.contains(&id)) {
             focused_span = Some((cursor_x, col_w));
         }
@@ -952,20 +954,23 @@ impl Alpenglowed {
                     .map(|layer| layer.wl_surface().clone())
             })
         });
-        let mut window = self
-            .windows
-            .iter()
+        // A selected toplevel waiting for its first buffer still owns its slot.
+        // Falling back here would let an earlier commit steal selection via focus_changed.
+        let window = match self
+            .layout_windows()
             .find(|(id, _)| *id == self.focused_index)
-            .and_then(|(_, win)| mapped_window(win));
-        if window.is_none() && !request_window {
-            window = self.space.elements().rev().find_map(mapped_window);
+        {
+            Some((_, win)) => mapped_window(win),
+            None if !request_window => self.space.elements().rev().find_map(mapped_window),
+            None => None,
         }
+        .cloned();
         let current = keyboard.current_focus();
         let target = keyboard_target(
             &mut self.exclusive_focus,
             exclusive,
             current.clone(),
-            window.cloned(),
+            window,
             request_window,
             |surface| focus_root(&self.space, surface),
         );
@@ -1536,6 +1541,29 @@ mod tests {
         // First two windows are stacked vertically in column 0
         assert_eq!(rects[0].1 .3, 400);
         assert_eq!(rects[1].1 .1, 400);
+    }
+
+    #[test]
+    fn revealed_strip_columns_fit_even_on_a_narrow_output() {
+        let columns = [
+            CompNiriColumn {
+                width: CompColumnWidth::Full,
+                window_indices: vec![0],
+            },
+            CompNiriColumn {
+                width: CompColumnWidth::OneThird,
+                window_indices: vec![1],
+            },
+        ];
+        for (width, x, expected_width) in [(80, -12, 64), (1, -20, 1)] {
+            let area = (-20, 0, width, 100);
+            let (right, offset) = compute_niri_strip_rects(area, &columns, Some(1), 0, 8);
+            assert_eq!(right[1], (1, (x, 8, expected_width, 84)));
+            assert!(offset > 0);
+            let (left, offset) = compute_niri_strip_rects(area, &columns, Some(0), offset, 8);
+            assert_eq!(left[0], (0, (x, 8, expected_width, 84)));
+            assert_eq!(offset, 0);
+        }
     }
 
     #[test]
