@@ -38,6 +38,11 @@ unsafe extern "C" {
 // streams at each boundary, including on `exit`, independently of those changes.
 const SHELL_DRIVER: &str = r#"
 exec 7<&0 8>&1 9>&2
+# Feed top-level invocations over a separate script pipe. The persistent shell
+# has no enclosing loop for a user's break or continue (even break 2) to escape.
+{
+command -p cat <<'__AG_SCRIPT'
+exec 0<&7
 __ag_token=$1
 shift
 __ag_seq=0
@@ -57,11 +62,35 @@ __ag_finish() {
     __ag_active=
 }
 trap '__ag_finish "$?" exit' 0
-while IFS= read -r __ag_source <&7; do
+__ag_document() {
+    # Batch simple here-documents only when the parser confirms that this
+    # delimiter alone completes the command. Other syntax stays with sh.
+    case "$__ag_source" in *'<<'*) ;; *) return 1 ;; esac
+    __ag_word=${__ag_source##*<<}
+    __ag_word=${__ag_word#-}
+    __ag_word=${__ag_word#"${__ag_word%%[![:blank:]]*}"}
+    __ag_word=${__ag_word%%[[:blank:]\;\|\&\<\>]*}
+    case "$__ag_word" in
+        \'*\'|\"*\") __ag_word=${__ag_word%?}; __ag_word=${__ag_word#?} ;;
+        \\*) __ag_word=${__ag_word#?} ;;
+    esac
+    case "$__ag_word" in ''|*[!a-zA-Z0-9_]*) return 1 ;; esac
+    # A syntax error before the candidate must be swallowed as literal data,
+    # not parsed as a command (e.g. an unfinished pipeline ending in # <<EOF).
+    command printf '{ :\n%s\n) )\n%s\n}\n' "$__ag_source" "$__ag_word" | command -p sh -n 2>/dev/null || return 1
+    while IFS= read -r __ag_line <&7; do
+        command printf '%s\n' "$__ag_line"
+        # A tab-stripped delimiter or a folded line needs the real parser.
+        case "$__ag_line" in *\\|"$__ag_word"|*"	$__ag_word") return 0 ;; esac
+    done
+    exit 2
+}
+__ag_next() {
+    IFS= read -r __ag_source <&7 || exit
     # Trim only for dispatch, not the text passed to eval, read or a here-document.
     __ag_cmd=${__ag_source#"${__ag_source%%[![:space:]]*}"}
     __ag_cmd=${__ag_cmd%"${__ag_cmd##*[![:space:]]}"}
-    [ -n "$__ag_cmd" ] || continue
+    case "$__ag_cmd" in ''|'#'*) return 1 ;; esac
     __ag_seq=$((__ag_seq + 1))
     __ag_active=1
     __ag_fence begin
@@ -70,28 +99,32 @@ while IFS= read -r __ag_source <&7; do
         __ag_status=0
     else
         # Parse without executing. An unfinished quote, compound command or
-        # here-document consumes the closing brace. -v tells us whether the
-        # parser reached that line or rejected the command before it.
-        while :; do
-            if __ag_check=$(command printf '{ :\n%s\n} # %s\n' "$__ag_source" "$__ag_token" | command -p sh -nv 2>&1); then
-                __ag_restore "$__ag_status"
-                eval "$__ag_source$__ag_newline"
-                __ag_status=$?
-                break
-            fi
+        # here-document consumes the closing brace. Check failures without
+        # the wrapper so a stray } cannot close our own group. -v tells us
+        # whether the parser reached the next line before rejecting input.
+        until command printf '{ :\n%s\n}\n' "$__ag_source" | command -p sh -n 2>/dev/null; do
+            __ag_check=$(command printf '%s\n# %s\n' "$__ag_source" "$__ag_token" | command -p sh -nv 2>&1)
             case "$__ag_check" in
                 *"$__ag_token"*)
-                    IFS= read -r __ag_more <&7 || exit 2
+                    if ! __ag_more=$(__ag_document); then
+                        IFS= read -r __ag_more <&7 || exit 2
+                    fi
                     __ag_source="$__ag_source$__ag_newline$__ag_more" ;;
                 *)
                     command printf '%s\n' "$__ag_check" >&2
                     __ag_status=2
-                    break ;;
+                    __ag_finish "$__ag_status"
+                    return 1 ;;
             esac
         done
+        return 0
     fi
     __ag_finish "$__ag_status"
-done
+    return 1
+}
+__AG_SCRIPT
+command -p yes 'if __ag_next; then __ag_restore "$__ag_status"; eval "$__ag_source$__ag_newline"; __ag_status=$?; __ag_finish "$__ag_status"; fi'
+} | command -p "$0" /dev/fd/0 "$@"
 "#;
 
 pub fn strip_ansi(s: &str) -> String {
@@ -1659,6 +1692,57 @@ mod tests {
         assert_eq!(blocks[1].command, "cat <<'EOF'");
         assert_eq!(blocks[1].output, ["  $HOME  ", "", "clear"]);
         assert_eq!(blocks[1].exit_code, Some(0));
+        assert_eq!(blocks[0].output, ["next"]);
+    }
+
+    #[test]
+    fn prompt_control_flow_and_comments_keep_the_shell_state() {
+        let console = console();
+        for line in [
+            "value=kept; cd /",
+            "continue",
+            "break 2",
+            "false",
+            "  # preserve the last status",
+            "echo $?:$value:$PWD",
+        ] {
+            console.write(line);
+        }
+        let blocks = wait_for(&console, |blocks| blocks.len() == 5);
+        assert_eq!(blocks[0].output, ["1:kept:/"]);
+        assert_eq!(blocks[1].exit_code, Some(1));
+    }
+
+    #[test]
+    fn syntax_errors_end_the_block_but_open_constructs_read_more_input() {
+        let console = console();
+        for line in [
+            "}",
+            "if true; then",
+            "echo 'two",
+            "lines'",
+            "fi",
+            "echo next",
+        ] {
+            console.write(line);
+        }
+        let blocks = wait_for(&console, |blocks| blocks.len() == 3);
+        assert_eq!(blocks[2].exit_code, Some(2));
+        assert_eq!(blocks[1].output, ["two", "lines"]);
+        assert_eq!(blocks[0].output, ["next"]);
+    }
+
+    #[test]
+    fn long_here_document_stops_at_its_own_delimiter() {
+        let console = console();
+        console.write("cat <<-'END' | wc -l | tr -d ' '");
+        for _ in 0..1000 {
+            console.write("  not END");
+        }
+        console.write("\tEND");
+        console.write("echo next");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 2);
+        assert_eq!(blocks[1].output, ["1000"]);
         assert_eq!(blocks[0].output, ["next"]);
     }
 
