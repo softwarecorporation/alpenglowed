@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, PipeReader, PipeWriter, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -18,12 +18,14 @@ use crepuscularity_gpui::{
     SharedString, Stateful, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
     WindowKind, WindowOptions,
 };
+use rustix::event::{poll, PollFd, PollFlags};
 
 use crate::components::Theme;
 use crate::icons::{self, SfSymbol};
 
 const SHELL: &str = "sh";
 const SIGKILL: i32 = 9;
+const PREVIEW_BYTES: usize = 4096;
 
 unsafe extern "C" {
     fn killpg(group: i32, signal: i32) -> i32;
@@ -156,6 +158,20 @@ struct TerminalSharedState {
 }
 
 impl TerminalSharedState {
+    fn new(current_cwd: String, git_branch: Option<String>) -> Self {
+        Self {
+            blocks: VecDeque::new(),
+            flat_output: VecDeque::new(),
+            flat_start: 0,
+            current_cwd,
+            git_branch,
+            next_id: 1,
+            alive: true,
+            dirty: false,
+            redraw: None,
+        }
+    }
+
     fn changed(&mut self) {
         self.dirty = true;
         if let Some(redraw) = self.redraw.take() {
@@ -225,7 +241,8 @@ pub struct TerminalConsole {
     child: Child,
     state: Arc<Mutex<TerminalSharedState>>,
     input_tx: Option<mpsc::Sender<String>>,
-    sockets: [Arc<UnixStream>; 3],
+    control: Arc<UnixStream>,
+    cancel: Option<PipeWriter>,
     workers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -271,6 +288,50 @@ fn read_field(reader: &mut impl BufRead) -> Option<String> {
     Some(String::from_utf8_lossy(field.strip_suffix(&[0])?).into_owned())
 }
 
+// The shell needs real pipes so commands can reopen /proc/self/fd/{1,2}.
+// Both readers also watch the same cancellation pipe, without consuming it.
+struct OutputPipe {
+    reader: PipeReader,
+    cancelled: Arc<PipeReader>,
+}
+
+impl OutputPipe {
+    fn pair(cancelled: &Arc<PipeReader>) -> io::Result<(Self, PipeWriter)> {
+        let (reader, writer) = io::pipe()?;
+        // Only the parent end is nonblocking, in case readiness changes after poll.
+        rustix::io::ioctl_fionbio(&reader, true)?;
+        Ok((
+            Self {
+                reader,
+                cancelled: cancelled.clone(),
+            },
+            writer,
+        ))
+    }
+}
+
+impl Read for OutputPipe {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let mut fds = [
+                PollFd::new(&self.reader, PollFlags::IN),
+                PollFd::new(self.cancelled.as_ref(), PollFlags::IN),
+            ];
+            poll(&mut fds, None)?;
+            if !fds[1].revents().is_empty() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            match self.reader.read(buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                result => return result,
+            }
+        }
+    }
+}
+
 // The fence can immediately follow unterminated output. Match it on raw bytes
 // before doing any lossy conversion or ANSI cleanup of the user's text.
 fn drain_output(
@@ -282,14 +343,17 @@ fn drain_output(
 ) -> bool {
     let mut buf = Vec::new();
     let mut position = None;
+    let mut previewed = 0;
     loop {
         // A background `printf` at the prompt may have no following newline
         // or fence. Publish the available text and extend that same row later.
         let chunk = match reader.fill_buf() {
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Ok([]) | Err(_) => return false,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+            Ok([]) if buf.is_empty() => return false,
             Ok(chunk) => chunk,
         };
+        let eof = chunk.is_empty();
         let size = chunk
             .iter()
             .position(|&b| b == b'\n')
@@ -303,17 +367,26 @@ fn drain_output(
         let complete = buf.ends_with(b"\n");
         let line = if complete {
             end.unwrap_or(&buf[..buf.len() - 1])
+        } else if eof {
+            buf.as_slice()
         } else {
-            // A fence can itself be split across socket reads.
-            let prefix = buf
-                .iter()
-                .rposition(|&b| b == fence[0])
-                .filter(|&i| fence.starts_with(&buf[i..]));
-            let visible = &buf[..prefix.unwrap_or(buf.len())];
-            if visible.is_empty() {
+            // Retain the raw line for final decoding, but stop rendering its
+            // prefix once the preview is full. Only the tail can hide a split fence.
+            if previewed == PREVIEW_BYTES {
                 continue;
             }
-            visible
+            let start = buf.len().saturating_sub(fence.len());
+            let prefix = buf[start..]
+                .iter()
+                .rposition(|&b| b == fence[0])
+                .map(|i| start + i)
+                .filter(|&i| fence.starts_with(&buf[i..]));
+            let visible = prefix.unwrap_or(buf.len()).min(PREVIEW_BYTES);
+            if visible == previewed {
+                continue;
+            }
+            previewed = visible;
+            &buf[..visible]
         };
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         let clean = strip_ansi(&String::from_utf8_lossy(line));
@@ -329,11 +402,12 @@ fn drain_output(
             return false;
         }
         state.append(id, output, &mut position);
-        if end.is_some() {
-            return true;
+        if eof || end.is_some() {
+            return end.is_some();
         }
         if complete {
             position = None;
+            previewed = 0;
             buf.clear();
         }
     }
@@ -346,42 +420,36 @@ impl TerminalConsole {
             .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| "~".to_string());
         let (control, shell) = UnixStream::pair().ok()?;
-        let (stdout, out) = UnixStream::pair().ok()?;
-        let (stderr, err) = UnixStream::pair().ok()?;
-        let sockets = [control, stdout, stderr].map(Arc::new);
-        let [control, stdout, stderr] = sockets.clone();
+        let control = Arc::new(control);
+        let responses = control.clone();
         let stdin = control.clone();
+        let (cancelled, cancel) = io::pipe().ok()?;
+        let cancelled = Arc::new(cancelled);
+        let (stdout, out) = OutputPipe::pair(&cancelled).ok()?;
+        let (stderr, err) = OutputPipe::pair(&cancelled).ok()?;
         let token = format!("{:016x}", RandomState::new().hash_one(()));
         let child = Command::new(SHELL)
             .args(["-c", SHELL_DRIVER, SHELL, &token])
             .env("PWD", &initial_cwd)
             .process_group(0)
             .stdin(Stdio::from(OwnedFd::from(shell)))
-            .stdout(Stdio::from(OwnedFd::from(out)))
-            .stderr(Stdio::from(OwnedFd::from(err)))
+            .stdout(out)
+            .stderr(err)
             .spawn()
             .ok()?;
 
-        let git_branch = detect_git_branch(&initial_cwd);
-
-        let state = Arc::new(Mutex::new(TerminalSharedState {
-            blocks: VecDeque::new(),
-            flat_output: VecDeque::new(),
-            flat_start: 0,
-            current_cwd: shorten_home_path(&initial_cwd),
-            git_branch,
-            next_id: 1,
-            alive: true,
-            dirty: false,
-            redraw: None,
-        }));
+        let state = TerminalSharedState::new(
+            shorten_home_path(&initial_cwd),
+            detect_git_branch(&initial_cwd),
+        );
+        let state = Arc::new(Mutex::new(state));
         let (input_tx, input_rx) = mpsc::channel::<String>();
 
         let shared = state.clone();
         let reader = thread::spawn(move || {
-            let mut control = BufReader::new(control.as_ref());
-            let mut stdout = BufReader::new(stdout.as_ref());
-            let mut stderr = BufReader::new(stderr.as_ref());
+            let mut control = BufReader::new(responses.as_ref());
+            let mut stdout = BufReader::new(stdout);
+            let mut stderr = BufReader::new(stderr);
             // Either stream can fill while the other is silent. Cross each
             // boundary on both before switching the owner of subsequent bytes.
             let mut drain = |id, seq, phase: &str| {
@@ -459,7 +527,8 @@ impl TerminalConsole {
             child,
             state,
             input_tx: Some(input_tx),
-            sockets,
+            control,
+            cancel: Some(cancel),
             workers: vec![reader, writer],
         };
 
@@ -613,10 +682,9 @@ impl Drop for TerminalConsole {
         }
         drop(self.input_tx.take());
         // A child can keep inherited descriptors open after the shell dies.
-        // Shutdown wakes blocked reads and writes even in that case.
-        for socket in &self.sockets {
-            let _ = socket.shutdown(Shutdown::Both);
-        }
+        // Hang up the independent cancellation pipe to wake both pollers.
+        drop(self.cancel.take());
+        let _ = self.control.shutdown(Shutdown::Both);
         // SAFETY: process_group(0) made the shell the leader of a private
         // process group. Its PID cannot be reused before our wait below.
         if unsafe { killpg(self.child.id() as i32, SIGKILL) } != 0 {
@@ -1249,6 +1317,114 @@ mod tests {
         assert_eq!(console.current_cwd(), cwd);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn commands_can_reopen_both_output_descriptors() {
+        let console = console();
+        console.write("echo fd_output >/proc/self/fd/1");
+        console.write("echo fd_error >/proc/self/fd/2");
+        console.write("echo next");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 3);
+        assert!(blocks.iter().all(|block| block.exit_code == Some(0)));
+        assert_eq!(blocks[2].output, ["fd_output"]);
+        assert_eq!(blocks[1].output, ["err: fd_error"]);
+        assert_eq!(blocks[0].output, ["next"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_an_idle_console_does_not_wait_for_inherited_writers() {
+        let console = console();
+        console.write("echo ready");
+        wait_for(&console, |blocks| blocks.len() == 1);
+        // Keep both pipe writers alive outside the shell's process group, as
+        // a detached descendant could, without leaving a process to clean up.
+        let writers = [1, 2].map(|fd| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(format!("/proc/{}/fd/{fd}", console.child.id()))
+                .unwrap()
+        });
+        let closer = thread::spawn(move || drop(console));
+        let stopped = try_until(|| closer.is_finished().then_some(()));
+        drop(writers);
+        assert!(stopped.is_some(), "terminal shutdown waited for output EOF");
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn long_partial_output_has_a_bounded_preview_and_an_exact_final_row() {
+        let console = console();
+        let bytes = 256 * 1024;
+        // Hold the command open after writing the large prefix. The other
+        // stream reports readiness so no timing assumption is needed.
+        console.write(&format!(
+            "printf '%0{bytes}d' 0; echo ready >&2; IFS= read -r tail; \
+             printf '\\033[32m%s\\033[0m' \"$tail\""
+        ));
+        let partial = wait_until(&console, |blocks| {
+            blocks.first().is_some_and(|block| {
+                block.running
+                    && block.output.iter().any(|line| line == "err: ready")
+                    && block.output.iter().any(|line| line.starts_with('0'))
+            })
+        });
+        let preview = partial[0]
+            .output
+            .iter()
+            .find(|line| line.starts_with('0'))
+            .unwrap();
+        assert!(preview.len() <= PREVIEW_BYTES);
+        console.write("tail");
+        let blocks = wait_for(&console, |blocks| blocks.len() == 1);
+        assert_eq!(blocks[0].exit_code, Some(0));
+        assert_eq!(blocks[0].output.len(), 2);
+        let expected = format!("{}tail", "0".repeat(bytes));
+        assert!(blocks[0].output.contains(&expected));
+        assert_eq!(console.output(), blocks[0].output);
+    }
+
+    #[test]
+    fn newline_and_eof_both_finish_long_rows_without_a_fence() {
+        let first = "one".repeat(PREVIEW_BYTES);
+        let last = "two".repeat(PREVIEW_BYTES);
+        let input = format!("{first}\r\n{last}");
+        let mut reader = BufReader::with_capacity(1024, input.as_bytes());
+        let mut state = TerminalSharedState::new("/".into(), None);
+        let id = state.begin("test".into());
+        let state = Mutex::new(state);
+        assert!(!drain_output(
+            &mut reader,
+            &state,
+            id,
+            b"\x1efence\x1f\n",
+            false
+        ));
+        assert_eq!(state.lock().unwrap().blocks[0].output, [first, last]);
+    }
+
+    #[test]
+    fn split_fences_finish_only_the_current_row_and_leave_the_next_bytes() {
+        let text = b"near\x1etoken:1:other\n\x1b[32munterminated\x1b[0m";
+        let fence = b"\x1etoken:1:end\x1f\n";
+        let input = [text.as_slice(), fence.as_slice(), b"next"].concat();
+        for split in 1..fence.len() {
+            let mut reader = BufReader::with_capacity(text.len() + split, input.as_slice());
+            let mut state = TerminalSharedState::new("/".into(), None);
+            let id = state.begin("test".into());
+            let state = Mutex::new(state);
+            assert!(drain_output(&mut reader, &state, id, fence, false));
+            assert_eq!(reader.fill_buf().unwrap(), b"next");
+            // A standalone split fence must not create even an empty preview row.
+            let mut marker = BufReader::with_capacity(split, fence.as_slice());
+            assert!(drain_output(&mut marker, &state, id, fence, false));
+            assert_eq!(
+                state.lock().unwrap().blocks[0].output,
+                ["near\x1etoken:1:other", "unterminated"]
+            );
+        }
+    }
+
     #[test]
     fn queued_commands_keep_their_streams_status_and_start_directory() {
         let console = console();
@@ -1430,7 +1606,7 @@ mod tests {
     #[test]
     fn exit_stops_the_console_and_rejects_further_input() {
         let console = console();
-        // The background child keeps the sockets open, so EOF cannot signal exit.
+        // The background child keeps the descriptors open, so EOF cannot signal exit.
         console.write("sleep 30 & exit 7");
         let blocks = wait_for(&console, |blocks| !console.is_alive() && blocks.len() == 1);
         assert_eq!(blocks[0].exit_code, Some(7));
