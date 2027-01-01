@@ -11,7 +11,9 @@ Alpenglowed is a Wayland **client of Cage**. Product SKUs are
 | `internet` | — | not this binary |
 
 Role: `ALPENGLOWED_ROLE`, else `/run/alpenglow/role`, else `desktop`.
-`potatoes` maps to `potato`. Anything else exits 2.
+`potatoes` maps to `potato`. An unknown role makes UI startup, `--polybar`,
+and `--polybar-module=role` exit with status 2. Diagnostics such as `--help`
+and `--session-contract` skip role validation.
 
 Session start lives in Alpenglow
 `system/backends/appliance/scripts/alpenglow-session-start`.
